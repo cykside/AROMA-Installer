@@ -18,8 +18,16 @@ jobs:
       - name: Build and run verification suite
         run: |
           make clean
-          make -j"$(nproc)"
-          make test
+          if ! make -j"$(nproc)" 2>build.err; then
+            cat build.err
+            echo "::error::$(tail -n 20 build.err | tr '\n' ' ')"
+            exit 1
+          fi
+          if ! make test 2>test.err; then
+            cat test.err
+            echo "::error::$(tail -n 20 test.err | tr '\n' ' ')"
+            exit 1
+          fi
           make recovery-zip
 
   build-android:
@@ -55,9 +63,14 @@ jobs:
       - name: Verify binary format & ELF alignment
         run: |
           file out/aroma_installer
-          readelf -l out/aroma_installer
+          readelf -lW out/aroma_installer
           if [ "${{ matrix.arch }}" = "arm64" ] || [ "${{ matrix.arch }}" = "x86_64" ]; then
-            readelf -l out/aroma_installer | awk '/LOAD/ { print $NF }' | grep -qx '0x4000'
+            ALIGNS="$(readelf -lW out/aroma_installer | awk '$1 == "LOAD" { print $NF }')"
+            echo "LOAD alignments: $ALIGNS"
+            if [ -z "$ALIGNS" ] || echo "$ALIGNS" | grep -qv '^0x4000$'; then
+              echo "::error::Unexpected LOAD alignment: $(echo "$ALIGNS" | tr '\n' ' ')"
+              exit 1
+            fi
           fi
 
       - name: Package flashable custom recovery ZIP

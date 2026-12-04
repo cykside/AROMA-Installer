@@ -48,7 +48,7 @@ OUT_DIR := out
 OBJ_DIR := $(OUT_DIR)/obj
 TARGET  := $(OUT_DIR)/aroma_installer
 
-CFLAGS := -O2 -Iinclude -Isrc \
+CFLAGS := -std=gnu11 -O2 -Iinclude -Isrc \
           -DFT2_BUILD_LIBRARY=1 -DDARWIN_NO_CARBON -D_AROMA_NODEBUG -DNO_ADLER32_VEC \
           -fdata-sections -ffunction-sections -fPIC -DPIC \
           -DAROMA_NAME="\"$(AROMA_NAME)\"" \
@@ -164,7 +164,7 @@ recovery-zip: $(TARGET)
 	./tools/build_recovery_zip.sh $(TARGET) $(OUT_DIR)/aroma-recovery.zip
 
 test: $(TARGET)
-	$(CC) -O2 -Wall -Wextra -Wno-unused-parameter -Iinclude -Isrc -D_AROMA_NODEBUG -o $(OUT_DIR)/test_android17 tests/test_android17.c src/libs/aroma_drm.c src/libs/aroma_recovery.c src/libs/aroma_memory.c libs/minzip/SysUtil.c -lm
+	$(CC) -std=gnu11 -O2 -Wall -Wextra -Wno-unused-parameter -Iinclude -Isrc -D_AROMA_NODEBUG -o $(OUT_DIR)/test_android17 tests/test_android17.c src/libs/aroma_drm.c src/libs/aroma_recovery.c src/libs/aroma_memory.c libs/minzip/SysUtil.c -lm
 	./$(OUT_DIR)/test_android17 $(TARGET)
 
 clean:
