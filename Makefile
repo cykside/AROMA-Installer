@@ -26,7 +26,7 @@ ARCH          ?= $(shell uname -m)
 API           ?= 28
 STATIC        ?= 0
 
-ifdef ANDROID_NDK
+ifneq ($(strip $(ANDROID_NDK)),)
   NDK_HOST_TAG ?= linux-x86_64
   NDK_BIN      := $(ANDROID_NDK)/toolchains/llvm/prebuilt/$(NDK_HOST_TAG)/bin
   ifeq ($(ARCH),arm64)
@@ -57,7 +57,7 @@ CFLAGS := -std=gnu11 -O2 -Iinclude -Isrc \
           -DAROMA_BUILD_CN="\"$(AROMA_CN)\""
 
 LDFLAGS := -Wl,--gc-sections -Wl,-z,max-page-size=16384
-ifdef ANDROID_NDK
+ifneq ($(strip $(ANDROID_NDK)),)
   CFLAGS += -Wno-deprecated-non-prototype
   LDLIBS := -lm
 else

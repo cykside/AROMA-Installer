@@ -11,6 +11,8 @@ jobs:
   host-test:
     name: Host Build & Tests (Linux x86_64)
     runs-on: ubuntu-latest
+    env:
+      ANDROID_NDK: ""
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -18,17 +20,10 @@ jobs:
       - name: Build and run verification suite
         run: |
           make clean
-          if ! make -j"$(nproc)" 2>build.err; then
-            cat build.err
-            echo "::error::$(tail -n 20 build.err | tr '\n' ' ')"
-            exit 1
-          fi
-          if ! make test 2>test.err; then
-            cat test.err
-            echo "::error::$(tail -n 20 test.err | tr '\n' ' ')"
-            exit 1
-          fi
-          make recovery-zip
+          make ANDROID_NDK= -j"$(nproc)"
+          file out/aroma_installer
+          make ANDROID_NDK= test
+          make ANDROID_NDK= recovery-zip
 
   build-android:
     name: Android Recovery Build (${{ matrix.arch }})
