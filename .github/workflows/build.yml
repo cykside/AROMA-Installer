@@ -1,0 +1,74 @@
+name: Build AROMA Installer
+
+on:
+  push:
+    branches:
+      - '**'
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  host-test:
+    name: Host Build & Tests (Linux x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build and run verification suite
+        run: |
+          make clean
+          make -j"$(nproc)"
+          make test
+          make recovery-zip
+
+  build-android:
+    name: Android Recovery Build (${{ matrix.arch }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, arm, x86_64]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Locate Android NDK
+        id: ndk
+        run: |
+          NDK_PATH="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"
+          if [ -z "$NDK_PATH" ] || [ ! -d "$NDK_PATH" ]; then
+            NDK_PATH="$(find /usr/local/lib/android/sdk/ndk -maxdepth 1 -mindepth 1 -type d 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
+          if [ -z "$NDK_PATH" ] || [ ! -d "$NDK_PATH" ]; then
+            echo "Error: Android NDK not found on runner" >&2
+            exit 1
+          fi
+          echo "Using Android NDK: $NDK_PATH"
+          echo "path=$NDK_PATH" >> "$GITHUB_OUTPUT"
+
+      - name: Build static recovery binary (${{ matrix.arch }}, API 28 for Android 9-17)
+        run: |
+          make clean
+          make ANDROID_NDK="${{ steps.ndk.outputs.path }}" ARCH="${{ matrix.arch }}" API=28 STATIC=1 -j"$(nproc)"
+
+      - name: Verify binary format & ELF alignment
+        run: |
+          file out/aroma_installer
+          readelf -l out/aroma_installer
+          if [ "${{ matrix.arch }}" = "arm64" ] || [ "${{ matrix.arch }}" = "x86_64" ]; then
+            readelf -l out/aroma_installer | awk '/LOAD/ { print $NF }' | grep -qx '0x4000'
+          fi
+
+      - name: Package flashable custom recovery ZIP
+        run: |
+          ./tools/build_recovery_zip.sh out/aroma_installer "out/aroma-recovery-${{ matrix.arch }}.zip"
+          unzip -l "out/aroma-recovery-${{ matrix.arch }}.zip" | head -n 30
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: aroma-recovery-${{ matrix.arch }}
+          path: |
+            out/aroma_installer
+            out/aroma-recovery-${{ matrix.arch }}.zip

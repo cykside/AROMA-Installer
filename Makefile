@@ -57,7 +57,12 @@ CFLAGS := -O2 -Iinclude -Isrc \
           -DAROMA_BUILD_CN="\"$(AROMA_CN)\""
 
 LDFLAGS := -Wl,--gc-sections -Wl,-z,max-page-size=16384
-LDLIBS  := -lm -lpthread
+ifdef ANDROID_NDK
+  CFLAGS += -Wno-deprecated-non-prototype
+  LDLIBS := -lm
+else
+  LDLIBS := -lm -lpthread
+endif
 
 ifeq ($(STATIC),1)
   LDFLAGS += -static
