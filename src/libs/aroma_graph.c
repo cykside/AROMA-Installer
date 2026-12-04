@@ -23,13 +23,27 @@
 
 #include <signal.h>
 #include <fcntl.h>
+#include <stdint.h>
+#include <sys/ioctl.h>
 #include <linux/fb.h>
 #include <sys/mman.h>
 #include <pthread.h>
 #include "../aroma.h"
+#include "aroma_drm.h"
+#include "aroma_recovery.h"
 
 /*****************************[ GLOBAL VARIABLES ]*****************************/
-static int                             ag_fb   = 0;       //-- FrameBuffer Handler
+static int                             ag_fb   = -1;      //-- FrameBuffer Handler
+static byte                            ag_use_drm = 0;    //-- Using DRM/KMS Backend
+static AROMA_DRM_CTX                   ag_drm;            //-- DRM/KMS Context
+static int                             ag_rotation = 0;   //-- Display Rotation (0/90/180/270)
+static int                             ag_log_w = 0;      //-- Logical Canvas Width
+static int                             ag_log_h = 0;      //-- Logical Canvas Height
+static byte                            ag_fb_doublebuf = 0; //-- FBDEV Double-Buffer Panning
+static int                             ag_fb_page = 0;    //-- Current FBDEV Displayed Page (0 or 1)
+static dword                           ag_fb_page_bytes = 0;
+static word              *             ag_fbuf_base = NULL;
+static byte              *             ag_fbuf32_base = NULL;
 static dword                           ag_fbsz = 0;
 static word              *             ag_fbuf = NULL;    //-- FrameBuffer Direct Memory
 static byte              *             ag_fbuf32 = NULL;
@@ -126,6 +140,27 @@ static const byte dither_tresshold_b[64]={
    5, 3, 5, 3, 5, 3, 5, 3
 };
 */
+static inline void ag_rot_coords(int lx, int ly, int * px, int * py) {
+  switch (ag_rotation) {
+    case 90:
+      *px = (int) ag_fbv.xres - 1 - ly;
+      *py = lx;
+      break;
+    case 180:
+      *px = (int) ag_fbv.xres - 1 - lx;
+      *py = (int) ag_fbv.yres - 1 - ly;
+      break;
+    case 270:
+      *px = ly;
+      *py = (int) ag_fbv.yres - 1 - lx;
+      break;
+    default:
+      *px = lx;
+      *py = ly;
+      break;
+  }
+}
+
 static int colorspace_positions[4] = {0, 0, 0, 0};
 int * ag_getcolorspace() {
   return colorspace_positions;
@@ -140,13 +175,14 @@ void ag_changecolorspace(int r, int g, int b, int a) {
     ag_blank(NULL); //-- 32bit Use Blank
     int x, y;
     
-    for (y = 0; y < ag_fbv.yres; y++) {
-      int yp = y * ag_fbv.xres;
-      int yd = (ag_fbf.line_length * y);
+    for (y = 0; y < ag_log_h; y++) {
+      int yp = y * ag_log_w;
       
-      for (x = 0; x < ag_fbv.xres; x++) {
+      for (x = 0; x < ag_log_w; x++) {
+        int px, py;
+        ag_rot_coords(x, y, &px, &py);
         int xy = yp + x;
-        int dxy = yd + (x * agclp);
+        int dxy = (ag_fbf.line_length * py) + (px * agclp);
         ag_bf32[xy] = ag_rgb32(
                         ag_fbuf32[dxy + (colorspace_positions[0] >> 3)],
                         ag_fbuf32[dxy + (colorspace_positions[1] >> 3)],
@@ -294,39 +330,204 @@ dword ag_calculatealpha16to32(color dcl, dword scl, byte l) {
   return ag_rgb32(r, g, b);
 }
 
+static byte                            ag_thread_started = 0;
+
+static void ag_detect_fbdev_colorspace() {
+  if ((ag_fbv.red.length == 8) && (ag_fbv.green.length == 8) && (ag_fbv.blue.length == 8)) {
+    colorspace_positions[0] = ag_fbv.red.offset;
+    colorspace_positions[1] = ag_fbv.green.offset;
+    colorspace_positions[2] = ag_fbv.blue.offset;
+    if (ag_fbv.transp.length == 8) {
+      colorspace_positions[3] = ag_fbv.transp.offset;
+    }
+    else {
+      /* Deduce remaining byte slot for XRGB/XBGR/RGBX/BGRX */
+      int used = (1 << (colorspace_positions[0] >> 3)) |
+                 (1 << (colorspace_positions[1] >> 3)) |
+                 (1 << (colorspace_positions[2] >> 3));
+      int slot;
+      colorspace_positions[3] = 24;
+      for (slot = 0; slot < 4; slot++) {
+        if ((used & (1 << slot)) == 0) {
+          colorspace_positions[3] = slot * 8;
+          break;
+        }
+      }
+    }
+  }
+  else {
+    colorspace_positions[0] = 16;
+    colorspace_positions[1] = 8;
+    colorspace_positions[2] = 0;
+    colorspace_positions[3] = 24;
+  }
+}
+
+static void ag_setup_rotation() {
+  ag_rotation = aroma_recovery_get_rotation();
+  if (ag_rotation == 90 || ag_rotation == 270) {
+    ag_log_w = (int) ag_fbv.yres;
+    ag_log_h = (int) ag_fbv.xres;
+  }
+  else {
+    ag_rotation = (ag_rotation == 180) ? 180 : 0;
+    ag_log_w = (int) ag_fbv.xres;
+    ag_log_h = (int) ag_fbv.yres;
+  }
+}
+
+int ag_rotation_get() {
+  return ag_rotation;
+}
+
 /*********************************[ FUNCTIONS ]********************************/
 //-- INITIALIZING AMARULLZ GRAPHIC
 byte ag_init() {
-  if (ag_fb > 0) {
+  if (ag_fb >= 0 || ag_use_drm) {
     return 0;
   }
-  
-  //-- Open Framebuffer
+
+  const char * backend_env = getenv("AROMA_BACKEND");
+  byte try_drm   = 1;
+  byte try_fbdev = 1;
+  if (backend_env != NULL) {
+    if (strcmp(backend_env, "fbdev") == 0) {
+      try_drm = 0;
+    }
+    else if (strcmp(backend_env, "drm") == 0) {
+      try_fbdev = 0;
+    }
+  }
+
+  //-- 1. Try DRM/KMS first (Standard on Android 10-17 Recovery / GKI kernels)
+  if (try_drm && aroma_drm_init(&ag_drm)) {
+    ag_use_drm = 1;
+    ag_fb_doublebuf = 0;
+    ag_fb_page = 0;
+    memset(&ag_fbf, 0, sizeof(ag_fbf));
+    memset(&ag_fbv, 0, sizeof(ag_fbv));
+    ag_fbv.xres           = ag_drm.width;
+    ag_fbv.yres           = ag_drm.height;
+    ag_fbv.bits_per_pixel = ag_drm.bpp;
+    ag_fbf.line_length    = ag_drm.pitch;
+    ag_fbf.smem_len       = (dword) ag_drm.bufs[0].size;
+
+    ag_setup_rotation();
+    ag_canvas(&ag_c, ag_log_w, ag_log_h);
+    ag_dp = (int) floor(min(ag_log_w, ag_log_h) / 160.0);
+    if (ag_dp < 1) {
+      ag_dp = 1;
+    }
+    agclp   = (byte) (ag_fbv.bits_per_pixel >> 3);
+    ag_fbsz = (dword) (ag_log_w * ag_log_h * ((agclp == 3) ? 4 : agclp));
+
+    if (ag_fbv.bits_per_pixel == 16) {
+      ag_32     = 0;
+      ag_fbuf   = (word *) aroma_drm_backbuffer(&ag_drm);
+      ag_b      = (word *) malloc(ag_fbsz);
+      ag_bz     = (word *) malloc(ag_fbsz);
+      memset(ag_b, 0, ag_fbsz);
+      memset(ag_bz, 0, ag_fbsz);
+      ag_16w    = ag_fbf.line_length / 2;
+      ag_16strd = (ag_16w != (int) ag_fbv.xres || ag_rotation != 0) ? 1 : 0;
+      ag_blank(NULL);
+    }
+    else {
+      ag_32     = 1;
+      ag_fbuf32 = (byte *) aroma_drm_backbuffer(&ag_drm);
+      ag_bf32   = (dword *) malloc(ag_fbsz);
+      ag_bz32   = (dword *) malloc(ag_fbsz);
+      memset(ag_bf32, 0, ag_fbsz);
+      memset(ag_bz32, 0, ag_fbsz);
+      colorspace_positions[0] = ag_drm.r_offset;
+      colorspace_positions[1] = ag_drm.g_offset;
+      colorspace_positions[2] = ag_drm.b_offset;
+      colorspace_positions[3] = ag_drm.a_offset;
+      ag_blank(NULL);
+    }
+
+    LOGS("Graphics Backend: DRM/KMS (%ux%u @ %ubpp, %s, rot=%d)\n",
+         ag_fbv.xres, ag_fbv.yres, ag_fbv.bits_per_pixel,
+         ag_drm.use_atomic ? "atomic" : "legacy", ag_rotation);
+
+    ag_canvas(&ag_recovery, ag_c.w, ag_c.h);
+    ag_draw(&ag_recovery, &ag_c, 0, 0);
+    //-- Refresh Draw Lock Thread
+    ag_isrun = 1;
+    ag_thread_started = 1;
+    pthread_create(&ag_pthread, NULL, ag_thread, NULL);
+    //-- Init FreeType
+    LOGS("Opening Freetype\n");
+    aft_open();
+    return 1;
+  }
+
+  if (!try_fbdev) {
+    LOGE("DRM/KMS initialization failed and FBDEV fallback disabled\n");
+    return 0;
+  }
+
+  //-- 2. Fallback to FBDEV (/dev/graphics/fb0, then /dev/fb0 — custom recovery compatible)
   ag_fb = open(AROMA_FRAMEBUFFER, O_RDWR, 0);
+  if (ag_fb < 0) {
+    ag_fb = open(AROMA_FRAMEBUFFER_ALT, O_RDWR, 0);
+  }
   
-  if (ag_fb > 0) {
+  if (ag_fb >= 0) {
+    //-- Unblank display in case custom recovery dimmed/blanked screen
+    ioctl(ag_fb, FBIOBLANK, FB_BLANK_UNBLANK);
+
     //-- Init Info from IO
-    ioctl(ag_fb, FBIOGET_FSCREENINFO, &ag_fbf);
-    ioctl(ag_fb, FBIOGET_VSCREENINFO, &ag_fbv);
-    //-- Init 32 Buffer
-    ag_canvas(&ag_c, ag_fbv.xres, ag_fbv.yres);
-    ag_dp = floor( min(ag_fbv.xres, ag_fbv.yres) / 160);
+    if (ioctl(ag_fb, FBIOGET_FSCREENINFO, &ag_fbf) < 0 ||
+        ioctl(ag_fb, FBIOGET_VSCREENINFO, &ag_fbv) < 0 ||
+        ag_fbv.xres == 0 || ag_fbv.yres == 0) {
+      close(ag_fb);
+      ag_fb = -1;
+      LOGE("FBDEV ioctl failed\n");
+      return 0;
+    }
+
+    ag_setup_rotation();
+    //-- Detect custom recovery FBDEV double-buffer panning support
+    ag_fb_page_bytes = ag_fbf.line_length * ag_fbv.yres;
+    ag_fb_doublebuf  = (ag_fbv.yres_virtual >= ag_fbv.yres * 2 &&
+                        ag_fb_page_bytes > 0 &&
+                        ag_fbf.smem_len >= ag_fb_page_bytes * 2) ? 1 : 0;
+    ag_fb_page       = 0;
+
+    //-- Init Canvas
+    ag_canvas(&ag_c, ag_log_w, ag_log_h);
+    ag_dp = (int) floor(min(ag_log_w, ag_log_h) / 160.0);
+    if (ag_dp < 1) {
+      ag_dp = 1;
+    }
     //-- Init Frame Buffer Size
     agclp    = (ag_fbv.bits_per_pixel >> 3);
-    ag_fbsz  = (ag_fbv.xres * ag_fbv.yres * ((agclp == 3) ? 4 : agclp));
+    ag_fbsz  = (ag_log_w * ag_log_h * ((agclp == 3) ? 4 : agclp));
     
     //-- Init Frame Buffer
     if (ag_fbv.bits_per_pixel == 16) {
       ag_32   = 0;
-      ag_fbuf = (word *) mmap(0, ag_fbf.smem_len, PROT_READ | PROT_WRITE, MAP_SHARED, ag_fb, 0);
+      ag_fbuf_base = (word *) mmap(0, ag_fbf.smem_len, PROT_READ | PROT_WRITE, MAP_SHARED, ag_fb, 0);
+      if (ag_fbuf_base == MAP_FAILED) {
+        ag_fbuf_base = NULL;
+        ag_fbuf = NULL;
+        ag_ccanvas(&ag_c);
+        close(ag_fb);
+        ag_fb = -1;
+        return 0;
+      }
+      ag_fbuf = ag_fbuf_base;
       ag_b    = (word *) malloc(ag_fbsz);
       ag_bz   = (word *) malloc(ag_fbsz);
+      memset(ag_b, 0, ag_fbsz);
+      memset(ag_bz, 0, ag_fbsz);
       //-- Resolution with Stride
       ag_16strd = 0;
       ag_16w    = ag_fbf.line_length / 2;
       
-      if (ag_16w != ag_fbv.xres) {
-        if (ag_16w / 2 == ag_fbv.xres) {
+      if (ag_16w != (int) ag_fbv.xres) {
+        if (ag_16w / 2 == (int) ag_fbv.xres) {
           ag_fbf.line_length = ag_fbf.line_length / 2;
           ag_16strd          = 0;
           ag_16w             = ag_fbv.xres;
@@ -335,6 +536,9 @@ byte ag_init() {
           ag_16strd = 1;
         }
       }
+      if (ag_rotation != 0) {
+        ag_16strd = 1;
+      }
       
       if (ag_16strd == 0) {
         //-- Can Use memcpy
@@ -342,16 +546,17 @@ byte ag_init() {
         memcpy(ag_c.data, ag_fbuf, ag_fbsz);
       }
       else {
-        //-- Should Bit per bit
+        //-- Copy respecting stride and rotation
         int x, y;
         
-        for (y = 0; y < ag_fbv.yres; y++) {
-          int yp = y * ag_fbv.xres;
-          int yd = (ag_16w * y);
+        for (y = 0; y < ag_log_h; y++) {
+          int yp = y * ag_log_w;
           
-          for (x = 0; x < ag_fbv.xres; x++) {
+          for (x = 0; x < ag_log_w; x++) {
+            int px, py;
+            ag_rot_coords(x, y, &px, &py);
             int xy = yp + x;
-            int dxy = yd + x;
+            int dxy = (ag_16w * py) + px;
             ag_b[xy] = ag_fbuf[dxy];
             ag_setpixel(&ag_c, x, y, ag_b[xy]);
           }
@@ -360,46 +565,33 @@ byte ag_init() {
     }
     else {
       ag_32     = 1;
-      /*
-      //-- Try Force 32bit standard color mode
-      ag_fbv.red.offset         = 16;
-      ag_fbv.red.length         = 8;
-      ag_fbv.red.msb_right      = 0;
-      ag_fbv.green.offset       = 8;
-      ag_fbv.green.length       = 8;
-      ag_fbv.green.msb_right    = 0;
-      ag_fbv.blue.offset        = 0;
-      ag_fbv.blue.length        = 8;
-      ag_fbv.blue.msb_right     = 0;
-      ag_fbv.transp.offset      = 24;
-      ag_fbv.transp.length      = 8;
-      ag_fbv.transp.msb_right   = 0;
-      //-- Activating
-      ag_fbv.activate |= FB_ACTIVATE_NOW | FB_ACTIVATE_FORCE;
-      ioctl(ag_fb, FBIOPUT_VSCREENINFO, &ag_fbv);
-      //-- Get Forced Data
-      ioctl(ag_fb, FBIOGET_FSCREENINFO, &ag_fbf);
-      ioctl(ag_fb, FBIOGET_VSCREENINFO, &ag_fbv);
-      */
       //-- Memory Allocation
-      ag_fbuf32 = (byte *) mmap(0, ag_fbf.smem_len, PROT_READ | PROT_WRITE, MAP_SHARED, ag_fb, 0);
+      ag_fbuf32_base = (byte *) mmap(0, ag_fbf.smem_len, PROT_READ | PROT_WRITE, MAP_SHARED, ag_fb, 0);
+      if (ag_fbuf32_base == MAP_FAILED) {
+        ag_fbuf32_base = NULL;
+        ag_fbuf32 = NULL;
+        ag_ccanvas(&ag_c);
+        close(ag_fb);
+        ag_fb = -1;
+        return 0;
+      }
+      ag_fbuf32 = ag_fbuf32_base;
       ag_bf32   = (dword *) malloc(ag_fbsz);
       ag_bz32   = (dword *) malloc(ag_fbsz);
       memset(ag_bf32, 0, ag_fbsz);
-      colorspace_positions[0] = 16;
-      colorspace_positions[1] = 8;
-      colorspace_positions[2] = 0;
-      colorspace_positions[3] = 24;
+      memset(ag_bz32, 0, ag_fbsz);
+      ag_detect_fbdev_colorspace();
       ag_blank(NULL); //-- 32bit Use Blank
       int x, y;
       
-      for (y = 0; y < ag_fbv.yres; y++) {
-        int yp = y * ag_fbv.xres;
-        int yd = (ag_fbf.line_length * y);
+      for (y = 0; y < ag_log_h; y++) {
+        int yp = y * ag_log_w;
         
-        for (x = 0; x < ag_fbv.xres; x++) {
+        for (x = 0; x < ag_log_w; x++) {
+          int px, py;
+          ag_rot_coords(x, y, &px, &py);
           int xy = yp + x;
-          int dxy = yd + (x * agclp);
+          int dxy = (ag_fbf.line_length * py) + (px * agclp);
           ag_bf32[xy] = ag_rgb32(
                           ag_fbuf32[dxy + (colorspace_positions[0] >> 3)],
                           ag_fbuf32[dxy + (colorspace_positions[1] >> 3)],
@@ -408,11 +600,16 @@ byte ag_init() {
         }
       }
     }
+
+    LOGS("Graphics Backend: FBDEV (%ux%u @ %ubpp, %s, rot=%d)\n",
+         ag_fbv.xres, ag_fbv.yres, ag_fbv.bits_per_pixel,
+         ag_fb_doublebuf ? "doublebuf" : "singlebuf", ag_rotation);
     
     ag_canvas(&ag_recovery, ag_c.w, ag_c.h);
     ag_draw(&ag_recovery, &ag_c, 0, 0);
     //-- Refresh Draw Lock Thread
     ag_isrun = 1;
+    ag_thread_started = 1;
     pthread_create(&ag_pthread, NULL, ag_thread, NULL);
     //-- Init FreeType
     LOGS("Opening Freetype\n");
@@ -420,12 +617,15 @@ byte ag_init() {
     return 1;
   }
   
+  LOGE("Cannot initialize graphics (neither DRM/KMS nor FBDEV available)\n");
   return 0;
 }
 void ag_close_thread() {
   ag_isrun = 0;
-  pthread_join(ag_pthread, NULL);
-  // pthread_detach(ag_pthread);
+  if (ag_thread_started) {
+    pthread_join(ag_pthread, NULL);
+    ag_thread_started = 0;
+  }
 }
 color aAlphaB(color scl, byte l) {
   if (l == 0) {
@@ -619,7 +819,7 @@ byte ag_draw_opa(
 
 //-- RELEASE AMARULLZ GRAPHIC
 void ag_close() {
-  if (ag_fb > 0) {
+  if (ag_fb >= 0 || ag_use_drm) {
     int fadesz = acfg()->fadeframes;
     
     if (fadesz > 0) {
@@ -657,17 +857,6 @@ void ag_close() {
       free(tmpb);
     }
     
-    /*
-    
-    
-      int anisz = floor(((float) agh()) / acfg()->fadeframes);
-      int i;
-      for (i = 1; i <= acfg()->fadeframes; i++) {
-        ag_draw(NULL, &ag_recovery, 0, (anisz * i));
-        ag_sync();
-      }
-    }
-    */
     ag_draw(&ag_c, &ag_recovery, 0, 0);
     ag_ccanvas(&ag_recovery);
     ag_sync();
@@ -682,8 +871,10 @@ void ag_close() {
       free(ag_bz32);
     }
     
-    if (ag_fbuf32 != NULL) {
-      munmap(ag_fbuf32, ag_fbsz);
+    if (!ag_use_drm && ag_fbuf32_base != NULL) {
+      munmap(ag_fbuf32_base, ag_fbf.smem_len ? ag_fbf.smem_len : ag_fbsz);
+      ag_fbuf32_base = NULL;
+      ag_fbuf32 = NULL;
     }
   }
   else if (ag_fbv.bits_per_pixel == 16) {
@@ -695,15 +886,25 @@ void ag_close() {
       free(ag_bz);
     }
     
-    if (ag_fbuf != NULL) {
-      munmap(ag_fbuf, ag_fbsz);
+    if (!ag_use_drm && ag_fbuf_base != NULL) {
+      munmap(ag_fbuf_base, ag_fbf.smem_len ? ag_fbf.smem_len : ag_fbsz);
+      ag_fbuf_base = NULL;
+      ag_fbuf = NULL;
     }
   }
   
-  //-- Cleanup Canvas & FrameBuffer
+  //-- Cleanup Canvas & Display Backend
   ag_ccanvas(&ag_c);
-  close(ag_fb);
-  ag_fb = 0;
+  if (ag_use_drm) {
+    aroma_drm_close(&ag_drm);
+    ag_use_drm = 0;
+    ag_fbuf32 = NULL;
+    ag_fbuf = NULL;
+  }
+  if (ag_fb >= 0) {
+    close(ag_fb);
+    ag_fb = -1;
+  }
   //-- Cleanup Freetype
   LOGS("Closing Freetype\n");
   aft_close();
@@ -786,10 +987,10 @@ void ag_copybusy(char * wait) {
   if (ag_32 == 1) {
     int x, y;
     
-    for (y = 0; y < ag_fbv.yres; y++) {
-      int yp = y * ag_fbv.xres;
+    for (y = 0; y < ag_log_h; y++) {
+      int yp = y * ag_log_w;
       
-      for (x = 0; x < ag_fbv.xres; x++) {
+      for (x = 0; x < ag_log_w; x++) {
         int xy  = yp + x;
         color c = tmpc.data[xy];
         ag_bz32[xy] = ag_rgb32(ag_r(c), ag_g(c), ag_b(c));
@@ -846,13 +1047,14 @@ void ag_busyprogress() {
         alp = min(alp, 255);
         
         for (y = bs_y; y < bs_y + bs_h; y++) {
-          int yp = y * ag_fbv.xres;
-          int xy  = yp + x;
-          int dxy = (ag_fbf.line_length * y) + (x * agclp);
+          int px, py;
+          ag_rot_coords(x, y, &px, &py);
+          int dxy = (ag_fbf.line_length * py) + (px * agclp);
           *((dword *) (ag_fbuf32 + dxy)) =
-            (alp << colorspace_positions[0]) |
-            (alp << colorspace_positions[1]) |
-            (alp << colorspace_positions[2]);
+            ((dword) alp << colorspace_positions[0]) |
+            ((dword) alp << colorspace_positions[1]) |
+            ((dword) alp << colorspace_positions[2]) |
+            ((dword) 0xff << colorspace_positions[3]);
         }
       }
     }
@@ -873,8 +1075,9 @@ void ag_busyprogress() {
         alp = min(alp, 255);
         
         for (y = bs_y; y < bs_y + bs_h; y++) {
-          int yp = y * ag_16w;
-          int xy  = yp + x;
+          int px, py;
+          ag_rot_coords(x, y, &px, &py);
+          int xy = (py * ag_16w) + px;
           ag_fbuf[xy] = ag_rgb(alp, alp, alp);
         }
       }
@@ -885,14 +1088,31 @@ void ag_busyprogress() {
     ag_sync();
   }
 }
-#ifdef __ARM_NEON__
+#if defined(__ARM_NEON__) || defined(__ARM_NEON)
 #include "neon/blt_neon.c"
 #endif
 void ag32fbufcopy(dword * bfbz) {
   int x, y;
-#ifdef __ARM_NEON__
+  if (ag_rotation != 0) {
+    for (y = 0; y < ag_log_h; y++) {
+      int yp = y * ag_log_w;
+      for (x = 0; x < ag_log_w; x++) {
+        int px, py;
+        ag_rot_coords(x, y, &px, &py);
+        int xy = yp + x;
+        *((dword *) (ag_fbuf32 + (ag_fbf.line_length * py) + (px * agclp))) =
+          ((dword) ag_r32(bfbz[xy]) << colorspace_positions[0]) |
+          ((dword) ag_g32(bfbz[xy]) << colorspace_positions[1]) |
+          ((dword) ag_b32(bfbz[xy]) << colorspace_positions[2]) |
+          ((dword) 0xff << colorspace_positions[3]);
+      }
+    }
+    return;
+  }
+
+#if defined(__ARM_NEON__) || defined(__ARM_NEON)
   
-  for (y = 0; y < ag_fbv.yres; y++) {
+  for (y = 0; y < (int) ag_fbv.yres; y++) {
     int yp = y * ag_fbv.xres;
     int yd = (ag_fbf.line_length * y);
     aMemcpyColorPos_neon(
@@ -902,16 +1122,17 @@ void ag32fbufcopy(dword * bfbz) {
   
 #else
   
-  for (y = 0; y < ag_fbv.yres; y++) {
+  for (y = 0; y < (int) ag_fbv.yres; y++) {
     int yp = y * ag_fbv.xres;
     int yd = (ag_fbf.line_length * y);
   
-    for (x = 0; x < ag_fbv.xres; x++) {
+    for (x = 0; x < (int) ag_fbv.xres; x++) {
       int xy = yp + x;
       *((dword *) (ag_fbuf32 + yd + (x * agclp))) =
-        (ag_r32(bfbz[xy]) << colorspace_positions[0]) |
-        (ag_g32(bfbz[xy]) << colorspace_positions[1]) |
-        (ag_b32(bfbz[xy]) << colorspace_positions[2]);
+        ((dword) ag_r32(bfbz[xy]) << colorspace_positions[0]) |
+        ((dword) ag_g32(bfbz[xy]) << colorspace_positions[1]) |
+        ((dword) ag_b32(bfbz[xy]) << colorspace_positions[2]) |
+        ((dword) 0xff << colorspace_positions[3]);
     }
   }
   
@@ -919,15 +1140,26 @@ void ag32fbufcopy(dword * bfbz) {
 }
 void ag16fbufcopy(word * bfbz) {
   int x, y;
+  if (ag_rotation != 0) {
+    for (y = 0; y < ag_log_h; y++) {
+      int yp = y * ag_log_w;
+      for (x = 0; x < ag_log_w; x++) {
+        int px, py;
+        ag_rot_coords(x, y, &px, &py);
+        int xp = (py * ag_fbf.line_length) + (px * agclp);
+        ag_fbuf[xp / 2] = bfbz[yp + x];
+      }
+    }
+    return;
+  }
   
-  for (y = 0; y < ag_fbv.yres; y++) {
+  for (y = 0; y < (int) ag_fbv.yres; y++) {
     int yp    = y * ag_fbv.xres;
     int ypos  = y * ag_fbf.line_length;
     
-    for (x = 0; x < ag_fbv.xres; x++) {
+    for (x = 0; x < (int) ag_fbv.xres; x++) {
       int xy = yp + x;
       int xp = ypos + (x * agclp);
-      // word * fbf = (word *) (((byte *) ag_fbuf) +xp);
       ag_fbuf[xp / 2] = bfbz[xy];
     }
   }
@@ -937,23 +1169,28 @@ void ag_drawcaret() {
     if (ag_caret[3] != 0) {
       int i    = 0;
       int crw  = ceil(((float) agdp()) / 2.0);
+      dword page_limit = ag_fb_page_bytes ? ag_fb_page_bytes : ag_fbf.smem_len;
       
       for (i = 0; i < ag_caret[2]; i++) {
-        int ypos = ag_fbf.line_length * (ag_caret[1] + i);
         int j;
         
         for (j = 0; j < crw; j++) {
-          int xpos = ypos + ((ag_caret[0] + j) * agclp);
+          int px, py;
+          ag_rot_coords(ag_caret[0] + j, ag_caret[1] + i, &px, &py);
+          int xpos = (ag_fbf.line_length * py) + (px * agclp);
           
           if (xpos >= 0) {
             if (ag_32 == 1) {
-              if (xpos < (ag_fbf.smem_len - 4)) {
-                ag_fbuf32[xpos + (colorspace_positions[0] >> 3)]   = 255 - ag_fbuf32[xpos + (16 >> 3)];
-                ag_fbuf32[xpos + (colorspace_positions[1] >> 3)] = 255 - ag_fbuf32[xpos + (8 >> 3)];
-                ag_fbuf32[xpos + (colorspace_positions[2] >> 3)]  = 255 - ag_fbuf32[xpos + (0 >> 3)];
+              if ((dword) xpos < (page_limit - 4)) {
+                int r_off = colorspace_positions[0] >> 3;
+                int g_off = colorspace_positions[1] >> 3;
+                int b_off = colorspace_positions[2] >> 3;
+                ag_fbuf32[xpos + r_off] = 255 - ag_fbuf32[xpos + r_off];
+                ag_fbuf32[xpos + g_off] = 255 - ag_fbuf32[xpos + g_off];
+                ag_fbuf32[xpos + b_off] = 255 - ag_fbuf32[xpos + b_off];
               }
             }
-            else if (xpos < (ag_fbf.smem_len - 2)) {
+            else if ((dword) xpos < (page_limit - 2)) {
               int  xp     = xpos / 2;
               word fbc    = ag_fbuf[xp];
               byte nr     = 255 - ag_r(fbc);
@@ -999,12 +1236,39 @@ void ag_setcaret(int x, int y, int h) {
   ag_caret[3] = 1;
 }
 void ag_refreshrate() {
+  if (!ag_use_drm && ag_fb < 0) {
+    return;
+  }
+
+  int next_fb_page = 0;
+  if (ag_use_drm) {
+    uint8_t * bb = aroma_drm_backbuffer(&ag_drm);
+    if (bb == NULL) {
+      return;
+    }
+    if (ag_32 == 1) {
+      ag_fbuf32 = bb;
+    }
+    else {
+      ag_fbuf = (word *) bb;
+    }
+  }
+  else {
+    //-- Custom recovery double-buffered FBDEV backbuffer selection
+    next_fb_page = ag_fb_doublebuf ? (ag_fb_page ^ 1) : 0;
+    if (ag_32 == 1) {
+      ag_fbuf32 = ag_fbuf32_base + (next_fb_page * ag_fb_page_bytes);
+    }
+    else {
+      ag_fbuf = (word *) ((byte *) ag_fbuf_base + (next_fb_page * ag_fb_page_bytes));
+    }
+  }
+
   //-- Copy Data
   if (ag_32 == 1) {
     if (ag_isbusy == 0) {
       ag32fbufcopy(ag_bf32);
       ag_drawcaret();
-      //memcpy(ag_fbuf32,ag_bf32,ag_fbsz);
     }
     else if (ag_isbusy == 2) {
       ag32fbufcopy(ag_bz32);
@@ -1020,7 +1284,6 @@ void ag_refreshrate() {
       if (ag_16strd == 0) {
         //-- Can Use memcpy
         memcpy(ag_fbuf, ag_b, ag_fbsz);
-        // ag16fbufcopy(ag_b);
       }
       else {
         ag16fbufcopy(ag_b);
@@ -1032,7 +1295,6 @@ void ag_refreshrate() {
       if (ag_16strd == 0) {
         //-- Can Use memcpy
         memcpy(ag_fbuf, ag_bz, ag_fbsz);
-        // ag16fbufcopy(ag_bz);
       }
       else {
         ag16fbufcopy(ag_bz);
@@ -1046,12 +1308,26 @@ void ag_refreshrate() {
     }
   }
   
-  //-- Wait For Draw
-  fsync(ag_fb);
-  //-- Force Refresh Display
-  ag_fbv.yoffset   = 0;
-  ag_fbv.activate |= FB_ACTIVATE_NOW | FB_ACTIVATE_FORCE;
-  ioctl(ag_fb, FBIOPUT_VSCREENINFO, &ag_fbv);
+  if (ag_use_drm) {
+    aroma_drm_flip(&ag_drm);
+  }
+  else {
+    //-- Present frame using FBIOPAN_DISPLAY (VBL -> NOW -> FBIOPUT_VSCREENINFO)
+    ag_fbv.yoffset  = (dword) (next_fb_page * ag_fbv.yres);
+    ag_fbv.activate = FB_ACTIVATE_VBL;
+    if (ioctl(ag_fb, FBIOPAN_DISPLAY, &ag_fbv) < 0) {
+      ag_fbv.activate = FB_ACTIVATE_NOW;
+      if (ioctl(ag_fb, FBIOPAN_DISPLAY, &ag_fbv) < 0) {
+        ag_fbv.activate = FB_ACTIVATE_NOW | FB_ACTIVATE_FORCE;
+        if (ioctl(ag_fb, FBIOPUT_VSCREENINFO, &ag_fbv) < 0) {
+          fsync(ag_fb);
+        }
+      }
+    }
+    if (ag_fb_doublebuf) {
+      ag_fb_page = next_fb_page;
+    }
+  }
 }
 
 byte ag_sync_locked = 0;
@@ -1064,21 +1340,21 @@ void ag_sync() {
     ag_refreshlock = 1;
     
     if (ag_32 == 1) {
-#ifdef __ARM_NEON__
+#if defined(__ARM_NEON__) || defined(__ARM_NEON)
       int y;
       
-      for (y = 0; y < ag_fbv.yres; y++) {
-        int yp = y * ag_fbv.xres;
-        aBlt32_neon(ag_fbv.xres, (dword *) (ag_bf32 + yp), (word *) (ag_c.data + yp), 0);
+      for (y = 0; y < ag_log_h; y++) {
+        int yp = y * ag_log_w;
+        aBlt32_neon(ag_log_w, (dword *) (ag_bf32 + yp), (word *) (ag_c.data + yp), 0);
       }
       
 #else
       int x, y;
       
-      for (y = 0; y < ag_fbv.yres; y++) {
-        int yp = y * ag_fbv.xres;
+      for (y = 0; y < ag_log_h; y++) {
+        int yp = y * ag_log_w;
       
-        for (x = 0; x < ag_fbv.xres; x++) {
+        for (x = 0; x < ag_log_w; x++) {
           int xy  = yp + x;
           color c = ag_c.data[xy];
           ag_bf32[xy] = ag_rgb32(ag_r(c), ag_g(c), ag_b(c));
@@ -1104,7 +1380,7 @@ void ag_sync_force() {
   }
 }
 static void * ag_sync_fade_thread(void * cookie) {
-  int frame = (int) cookie;
+  int frame = (int)(intptr_t) cookie;
   ag_isbusy = 0;
   ag_sync_locked = 1;
   ag_refreshlock = 1;
@@ -1177,11 +1453,11 @@ static void * ag_sync_fade_thread(void * cookie) {
   return NULL;
 }
 void ag_sync_fade_wait(int frame) {
-  ag_sync_fade_thread((void *) frame);
+  ag_sync_fade_thread((void *)(intptr_t) frame);
 }
 void ag_sync_fade(int frame) {
   pthread_t threadsyncfade;
-  pthread_create(&threadsyncfade, NULL, ag_sync_fade_thread, (void *) frame);
+  pthread_create(&threadsyncfade, NULL, ag_sync_fade_thread, (void *)(intptr_t) frame);
   pthread_detach(threadsyncfade);
 }
 byte ag_blur_h(CANVAS * d, CANVAS * s, int radius) {
@@ -1384,12 +1660,12 @@ void ag_blank(CANVAS * c) {
 
 //-- Width
 int agw() {
-  return ag_fbv.xres;
+  return ag_log_w;
 }
 
 //-- Height
 int agh() {
-  return ag_fbv.yres;
+  return ag_log_h;
 }
 
 int agdp() {

@@ -25,6 +25,7 @@
 #include <time.h>
 #include <errno.h>
 #include "../aroma.h"
+#include "../libs/aroma_recovery.h"
 
 static byte      ai_run              = 0;
 static int       ai_progani_pos      = 0;
@@ -141,9 +142,9 @@ void ai_actionsavelog(char * name) {
 }
 void ai_dump_logs() {
   char dumpname[256];
-  char msgtext[256];
-  snprintf(dumpname, 255, "%s.log.txt", getArgv(1));
-  snprintf(msgtext, 255, "Install Log will be saved into:\n\n<#060>%s</#>\n\nAre you sure you want to save it?", dumpname);
+  char msgtext[384];
+  aroma_recovery_log_path(getArgv(1), dumpname, sizeof(dumpname));
+  snprintf(msgtext, sizeof(msgtext), "Install Log will be saved into:\n\n<#060>%s</#>\n\nAre you sure you want to save it?", dumpname);
   byte res = aw_confirm(
                ai_win,
                "Save Install Log",
@@ -176,7 +177,7 @@ void ai_dump_logs() {
       aw_alert(
         ai_win,
         "Save Install Log Error",
-        "Install Logs has been saved...",
+        errInfo,
         "@alert",
         NULL
       );
@@ -191,10 +192,14 @@ static void * aroma_install_package(void * cookie) {
     aw_post(aw_msg(15, 0, 0, 0));
     return NULL;
   }
+  chmod(AROMA_TMP "/update-binary", 0755);
   
   //-- Create Pipe
   int pipefd[2];
-  pipe(pipefd);
+  if (pipe(pipefd) != 0) {
+    aw_post(aw_msg(15, 0, 0, 0));
+    return NULL;
+  }
   char ** argscmd       = malloc(sizeof(char *) * 5);
   char    binary[256];
   char    pipestr[10];
@@ -213,18 +218,34 @@ static void * aroma_install_package(void * cookie) {
   // LOGS("Installer: Execute\n");
   
   if (pid == 0) {
-    setenv("UPDATE_PACKAGE",  getArgv(1), 1);
-    setenv("AROMA_TMP",       AROMA_TMP, 1);
-    setenv("AROMA_VERSION",   AROMA_VERSION, 1);
-    setenv("AROMA_BUILD",     AROMA_BUILD, 1);
-    setenv("AROMA_BUILD_CN",  AROMA_BUILD_CN, 1);
-    setenv("AROMA_NAME",      AROMA_NAME, 1);
-    setenv("AROMA_COPY",      AROMA_COPY, 1);
+    AROMA_RECOVERY_TYPE rtype = aroma_recovery_detect();
+    const char * rname = aroma_recovery_name();
+    const char * rver  = aroma_recovery_version();
+    const char * rslot = aroma_recovery_slot();
+    int          rapi  = aroma_recovery_android_api();
+    char         apibuf[16];
+    snprintf(apibuf, sizeof(apibuf), "%d", rapi);
+    setenv("UPDATE_PACKAGE",         getArgv(1), 1);
+    setenv("AROMA_RECOVERY_API",     getArgv(0), 1);
+    setenv("AROMA_RECOVERY_TYPE",    rname, 1);
+    setenv("AROMA_RECOVERY_VERSION", rver, 1);
+    setenv("AROMA_IS_TWRP",          (rtype == AROMA_REC_TWRP || rtype == AROMA_REC_PBRP) ? "1" : "0", 1);
+    setenv("AROMA_IS_PBRP",          (rtype == AROMA_REC_PBRP) ? "1" : "0", 1);
+    setenv("AROMA_SLOT_SUFFIX",      rslot, 1);
+    if (rapi > 0) {
+      setenv("AROMA_ANDROID_API",    apibuf, 1);
+    }
+    setenv("AROMA_TMP",              AROMA_TMP, 1);
+    setenv("AROMA_VERSION",          AROMA_VERSION, 1);
+    setenv("AROMA_BUILD",            AROMA_BUILD, 1);
+    setenv("AROMA_BUILD_CN",         AROMA_BUILD_CN, 1);
+    setenv("AROMA_NAME",             AROMA_NAME, 1);
+    setenv("AROMA_COPY",             AROMA_COPY, 1);
     dup2(pipefd[1], STDOUT_FILENO);
     dup2(pipefd[1], STDERR_FILENO);
     close(pipefd[0]);
-    execv(binary, argscmd);
-    _exit(-1);
+    aroma_recovery_exec_updater(binary, argscmd);
+    _exit(127);
   }
   
   // LOGS("Installer: Initializing PIPE\n");
@@ -261,32 +282,47 @@ static void * aroma_install_package(void * cookie) {
     else if (strcmp(command, "progress") == 0) {
       char * fraction_s    = strtok(NULL, " \n");
       char * numfiles_s    = strtok(NULL, " \n");
-      float progsize      = strtof(fraction_s, NULL);
-      ai_progress_fract_n = strtol(numfiles_s, NULL, 10);
-      ai_progress_fract_c = 0;
-      ai_progress_fract_l = alib_tick();
-      
-      if (ai_progress_fract_n > 0) {
-        ai_progress_fract = progsize / ai_progress_fract_n;
-      }
-      else if (ai_progress_fract_n < 0) {
-        ai_progress_fract = progsize / abs(ai_progress_fract_n);
-      }
-      else {
-        ai_progress_fract = 0;
-        ai_progress_pos   = progsize;
+      if (fraction_s && numfiles_s) {
+        float progsize      = strtof(fraction_s, NULL);
+        ai_progress_fract_n = strtol(numfiles_s, NULL, 10);
+        ai_progress_fract_c = 0;
+        ai_progress_fract_l = alib_tick();
+        
+        if (ai_progress_fract_n > 0) {
+          ai_progress_fract = progsize / ai_progress_fract_n;
+        }
+        else if (ai_progress_fract_n < 0) {
+          ai_progress_fract = progsize / abs(ai_progress_fract_n);
+        }
+        else {
+          ai_progress_fract = 0;
+          ai_progress_pos   = progsize;
+        }
       }
     }
     else if (strcmp(command, "set_progress") == 0) {
       char * fraction_s = strtok(NULL, " \n");
-      ai_progress_fract   = 0;
-      ai_progress_fract_n = 0;
-      ai_progress_fract_c = 0;
-      ai_progress_pos     = strtof(fraction_s, NULL);
+      if (fraction_s) {
+        ai_progress_fract   = 0;
+        ai_progress_fract_n = 0;
+        ai_progress_fract_c = 0;
+        ai_progress_pos     = strtof(fraction_s, NULL);
+      }
     }
     else if (strcmp(command, "firmware") == 0) {
       //-- Firmware Command
       fprintf(apipe(), "%s\n", ai_trim(bufall));
+    }
+    else if (strcmp(command, "wipe_cache") == 0) {
+      //-- Forward wipe_cache request to recovery
+      fprintf(apipe(), "wipe_cache\n");
+      fprintf(fp, "  [wipe_cache]\n");
+    }
+    else if (strcmp(command, "log") == 0) {
+      char * str = strtok(NULL, "\n");
+      if (str) {
+        fprintf(fp, "  [log] %s\n", ai_trim(str));
+      }
     }
     else if (strcmp(command, "ui_print") == 0) {
       char * str = strtok(NULL, "\n");
@@ -309,23 +345,32 @@ static void * aroma_install_package(void * cookie) {
           fprintf(fp, "  %s\n", t_trimmed);
         }
       }
+      else {
+        //-- Shell updaters emit bare "ui_print\n" for blank lines
+        actext_appendtxt(ai_buftxt, "");
+        fprintf(fpi, "\n");
+        fprintf(fp, "\n");
+      }
     }
     else if (strcmp(command, "minzip:") == 0) {
-      char * minzipcmd = ai_trim(strtok(NULL, "\""));
+      char * raw_cmd = strtok(NULL, "\"");
+      char * minzipcmd = raw_cmd ? ai_trim(raw_cmd) : NULL;
       
-      if (strcmp(minzipcmd, "Extracted file") == 0) {
+      if (minzipcmd && strcmp(minzipcmd, "Extracted file") == 0) {
         char * filename = strtok(NULL, "\" \n");
-        char * fstr = ai_fixlen(filename, "Extract:");
-        
-        if (fstr != NULL) {
-          snprintf(ai_progress_info, 100, "<#selectbg_g>Extract:</#>%s", fstr);
-          free(fstr);
+        if (filename) {
+          char * fstr = ai_fixlen(filename, "Extract:");
+          
+          if (fstr != NULL) {
+            snprintf(ai_progress_info, 100, "<#selectbg_g>Extract:</#>%s", fstr);
+            free(fstr);
+          }
+          else {
+            snprintf(ai_progress_info, 100, "<#selectbg_g>Extract:</#>%s", filename);
+          }
+          
+          fprintf(fp, "    Extract: %s\n", filename);
         }
-        else {
-          snprintf(ai_progress_info, 100, "<#selectbg_g>Extract:</#>%s", filename);
-        }
-        
-        fprintf(fp, "    Extract: %s\n", filename);
         
         if (ai_progress_fract_n > 0) {
           if (ai_progress_fract_c < ai_progress_fract_n) {

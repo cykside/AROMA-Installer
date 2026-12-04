@@ -100,20 +100,6 @@ local int host_is_bigendian()
 #ifndef NO_ADLER32_VEC
 #  if defined(__arm__)
 #    include "adler32_arm.c"
-#  elif defined(__alpha__)
-#    include "alpha/adler32.c"
-#  elif defined(__bfin__)
-#    include "bfin/adler32.c"
-#  elif defined(__ia64__)
-#    include "ia64/adler32.c"
-#  elif defined(__mips__)
-#    include "mips/adler32.c"
-#  elif defined(__powerpc__) || defined(__powerpc64__)
-#    include "ppc/adler32.c"
-#  elif defined(__sparc) || defined(__sparc__)
-#    include "sparc/adler32.c"
-#  elif defined(__i386__) || defined(__x86_64__)
-#    include "x86/adler32.c"
 #  endif
 #endif
 

@@ -317,6 +317,6 @@ void ZLIB_INTERNAL zcfree (opaque, ptr)
 
 #endif /* MY_ZCALLOC */
 
-#if defined(__i386__) || defined(__x86_64__)
+#if (defined(__i386__) || defined(__x86_64__)) && defined(ZLIB_HAVE_X86_CPUDET)
 #  include "x86/cpudet.c"
 #endif

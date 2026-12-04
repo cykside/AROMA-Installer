@@ -34,7 +34,12 @@
 #include "input/input_device.c"
 
 //-- GLOBAL EVENT VARIABLE
-static  char      key_pressed[KEY_MAX + 1];
+#if (KEY_MAX + 1) > 1024
+#define AROMA_KEY_PRESSED_MAX (KEY_MAX + 1)
+#else
+#define AROMA_KEY_PRESSED_MAX 1024
+#endif
+static  char      key_pressed[AROMA_KEY_PRESSED_MAX];
 
 //-- AROMA CUSTOM MESSAGE
 static  dword     atouch_winmsg[64];
@@ -97,38 +102,60 @@ float vibrate_rate = 0.5;
 void set_vibrate_rate(byte rate) {
   vibrate_rate = ((float) rate) / 10;
 }
-//-- VIBRATE FUNCTION
+static int write_sysfs_str(const char * path, const char * val) {
+  int fd = open(path, O_WRONLY);
+  if (fd < 0) {
+    return -1;
+  }
+  ssize_t len = (ssize_t) strlen(val);
+  ssize_t ret = write(fd, val, len);
+  close(fd);
+  return (ret == len) ? 0 : -1;
+}
+
+//-- VIBRATE FUNCTION (Supports Android 9-17 LED vibrator & legacy timed_output)
 int vibrate(int timeout_ms) {
   if (vibrate_rate == 0) {
     // NO VIBRATE
     return 0;
   }
   
-  char str[20];
-  int fd;
-  int ret;
-  fd = open("/sys/class/timed_output/vibrator/enable", O_WRONLY);
-  
-  if (fd < 0) {
-    return -1;
+  char str[24];
+  int dur = (int) round((float) timeout_ms * vibrate_rate);
+  if (dur <= 0) {
+    return 0;
   }
-  
-  ret = snprintf(str, sizeof(str), "%d", (int) round((float) timeout_ms * vibrate_rate));
-  ret = write(fd, str, ret);
-  close(fd);
-  
-  if (ret < 0) {
-    return -1;
+  snprintf(str, sizeof(str), "%d", dur);
+
+  /* Modern Android 9-17 LED vibrator class (Qualcomm/GKI) */
+  if (write_sysfs_str("/sys/class/leds/vibrator/duration", str) == 0) {
+    if (write_sysfs_str("/sys/class/leds/vibrator/activate", "1") == 0) {
+      return 0;
+    }
+    if (write_sysfs_str("/sys/class/leds/vibrator/state", "1") == 0) {
+      return 0;
+    }
   }
-  
-  return 0;
+
+  /* Legacy Android timed_output vibrator */
+  if (write_sysfs_str("/sys/class/timed_output/vibrator/enable", str) == 0) {
+    return 0;
+  }
+
+  return -1;
 }
 
 //-- KEYPRESS MANAGER
 int ui_key_pressed(int key) {
+  if (key < 0 || key >= AROMA_KEY_PRESSED_MAX) {
+    return 0;
+  }
   return key_pressed[key];
 }
 void set_key_pressed(int key, char val) {
+  if (key < 0 || key >= AROMA_KEY_PRESSED_MAX) {
+    return;
+  }
   key_pressed[key] = val;
 }
 

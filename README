@@ -2,12 +2,75 @@ AROMA is an advanced update-binary for Android that contains many features
 like Wizard Installation, Touch User Interface (AROMA UI), Customizable Packages,
 System Inspecting, Themeable, and User Interactive.
 
-* How To Build With Android Build Environment
-  1. Copy whole directory into /external/aroma-installer
+* Android 9–17 (API 28–37) & Modern Recovery Support
+  - Single static arm64 binary compiled with API=28 and 16KB ELF alignment
+    (-Wl,-z,max-page-size=16384) runs across Android 9, 10, 11, 12, 13, 14,
+    15, 16, and 17 (both 4KB and 16KB page-size kernels); 32-bit arm & x86_64
+    builds are also supported.
+  - Dynamic sysconf(_SC_PAGESIZE) alignment in minzip (4KB & 16KB safe).
+  - Self-contained Linux DRM/KMS graphics backend (/dev/dri/card0..7) with Atomic
+    and Legacy KMS, automatic multi-fourcc primary-plane format negotiation
+    (XRGB8888, XBGR8888, ARGB8888, ABGR8888, RGBX8888, RGBA8888, RGB565),
+    double-buffering, and automatic fallback to FBDEV (/dev/graphics/fb0 and
+    /dev/fb0). Override with AROMA_BACKEND=drm|fbdev.
+  - Modern Linux Multi-Touch Protocol B input driver (ABS_MT_SLOT, ABS_MT_TRACKING_ID,
+    BTN_TOUCH, ABS_X/Y calibration fallback, 64 input devices, 64-bit overflow-safe
+    coordinate calibration) and modern + legacy vibrator sysfs support.
+  - Android 9-17 Recovery runtime support: updater API v1-v4+, smart /sbin
+    (Android 9-10) vs /system/bin (Android 11-17) binary discovery, getprop +
+    Treble partition build.prop lookup, A/B slot detection, and mount/umount.
+
+* Modern Android Custom Recovery Support
+  - Automatic recovery environment & A/B slot detection exposed via:
+      * Edify functions:
+          - getrecovery() -> returns detected recovery type
+          - getslot()     -> returns "_a", "_b", or "" (A-only)
+      * Child installer environment: AROMA_RECOVERY_TYPE, AROMA_RECOVERY_VERSION,
+        AROMA_SLOT_SUFFIX, AROMA_ANDROID_API
+  - Custom recovery FBDEV display handling: FBIOBLANK unblank on startup and
+    double-buffered FBIOPAN_DISPLAY panning (VBL -> NOW -> FBIOPUT_VSCREENINFO),
+    plus DRM/KMS Atomic + Legacy support on newer GKI recovery builds.
+  - Display & touch rotation (0/90/180/270 degrees) automatically read from
+    recovery rotation properties or overridden via AROMA_ROTATION.
+    Optional touch axis overrides: AROMA_TOUCH_SWAP_XY, AROMA_TOUCH_FLIP_X, AROMA_TOUCH_FLIP_Y.
+  - Dynamic super partition mount/unmount via custom recovery CLI when available,
+    with standard mount/umount fallback.
+  - Transparent shell fallback for `update-binary-installer` scripts across both
+    Android 9-10 (`/sbin/sh`) and Android 11-17 (`/system/bin/sh`).
+  - Universal architecture-independent POSIX shell updater template
+    (`tools/update-binary-installer.sh`) bundled by default in `make recovery-zip`
+    so ZIPs work on modern Android devices including 64-bit-only phones.
+  - ADB sideload-safe install log saving (automatically redirects `/sideload/...`
+    and `/tmp/...` logs to writable storage under `/sdcard/`, `/data/media/0/`,
+    or `/tmp/`).
+  - Flashable ZIP packager for custom recovery:
+      # Universal Android 9-17 arm64 build (recommended):
+      make ANDROID_NDK=/path/to/android-ndk ARCH=arm64 API=28 STATIC=1
+      make recovery-zip
+      # Or 32-bit ARM build for legacy 32-bit-only Android 9-12 devices:
+      make ANDROID_NDK=/path/to/android-ndk ARCH=arm API=28 STATIC=1
+      ./tools/build_recovery_zip.sh out/aroma_installer out/aroma-recovery-arm32.zip
+      # Or with a custom update-binary-installer script/binary:
+      ./tools/build_recovery_zip.sh out/aroma_installer out/my-rom.zip [custom-updater]
+
+* How To Build With Modern Android Recovery Soong Tree (Android.bp)
+  1. Copy whole directory into external/aroma-installer
+  2. # source build/envsetup.sh
+  3. # lunch <device_recovery_target>-eng
+  4. # m aroma_installer
+
+* How To Build With Legacy Android Build Environment (Android.mk)
+  1. Copy whole directory into external/aroma-installer
   2. # . build/envsetup.sh
   3. # lunch full_yourdevice-eng
   4. # make -j4 aroma_installer
   5. # make aroma_installer.zip
+
+* How To Build Standalone With Android NDK (Android 9–17) or Linux Host
+  - Universal Android 9-17 arm64 static recovery binary:
+      make ANDROID_NDK=/path/to/android-ndk ARCH=arm64 API=28 STATIC=1
+  - Linux host build & verification tests:
+      make test
 
 * Programming Language
   It was application which runs on Android device but not on Android OS 

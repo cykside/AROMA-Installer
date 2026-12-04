@@ -29,6 +29,9 @@
 //
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
+#include <ctype.h>
+#include <signal.h>
 #include <math.h>
 #include <string.h>
 #include <unistd.h>
@@ -48,7 +51,7 @@
 //
 // ARM NEON - Testing Only
 //
-#ifdef __ARM_NEON__
+#if defined(__ARM_NEON__) || defined(__ARM_NEON)
 #include <arm_neon.h>
 #endif
 
@@ -98,6 +101,7 @@
 #define AROMA_UPDATESCRPT "META-INF/com/google/android/updater-script"
 #define AROMA_ORIB        "META-INF/com/google/android/update-binary-installer"
 #define AROMA_FRAMEBUFFER "/dev/graphics/fb0"
+#define AROMA_FRAMEBUFFER_ALT "/dev/fb0"
 #define AROMA_INSTALL_LOG (AROMA_TMP "/.install.log")
 #define AROMA_INSTALL_TXT (AROMA_TMP "/.install.txt")
 #define AROMA_THEME_CNT   24
@@ -554,6 +558,7 @@ byte aft_drawfont(CANVAS * _b, byte isbig, int fpos, int xpos, int ypos, color c
 // AROMA PNG Font Functions
 //
 byte      apng_loadfont(PNGFONTS * pngfont, const char * imgname);      // Load PNG Font From Zip Item
+void      apng_closefont(PNGFONTS * p);                                 // Release PNG Font
 byte      apng_drawfont(CANVAS * _b, PNGFONTS * p, byte fpos,           // Draw PNG Font Into Canvas
                         int xpos, int ypos, color cl, byte underline, byte bold);
 byte      apng_draw_ex(CANVAS * _b, PNGCANVAS * p, int xpos,            // Draw PNG Font Into Canvas
@@ -573,11 +578,13 @@ void      ag_changecolorspace(int r, int g, int b, int a); // Change Color Space
 void      ag_sync();                        // Sync Main Canvas with Framebuffer
 int       agw();                            // Get Display X Resolution
 int       agh();                            // Get Display Y Resolution
+int       ag_rotation_get();                // Get Active Display Rotation (0/90/180/270)
 int       agdp();                           // Get Device Pixel Size (WVGA = 3, HVGA = 2)
 void      set_agdp(int dp);                 // Force Graphic Device Pixel Size
 void      ag_sync_fade(int frame);          // Transition Sync - Async
 void      ag_sync_fade_wait(int frame);     // Transition Sync - Sync
 void      ag_sync_force();                  // Force to Sync
+byte      ag_blur(CANVAS * d, CANVAS * s, int radius); // Gaussian-like Blur
 void      ag_setbusy();                     // Set Display to show Please Wait Progress
 void      ag_setbusy_withtext(char * text); // Display Busy Progress with Custom Text
 
@@ -715,6 +722,7 @@ int     ev_get(struct input_event * ev, unsigned dont_wait);
 int     ui_wait_key();
 int     ui_key_pressed(int key);
 void    ui_clear_key_queue();
+void    ui_clear_key_queue_ex();
 int     touchX();
 int     touchY();
 int     ontouch();

@@ -59,8 +59,9 @@ struct _AINPUT_STRUCT {
   AINPUT_CB_CONFIG     cb_config;       /* Runtime Configuration */
   
   /* AROMA CORE Runtime Data */
-  int   screen_width;                   /* Screen Width */
-  int   screen_height;                  /* Screen Height */
+  int   screen_width;                   /* Logical Screen Width */
+  int   screen_height;                  /* Logical Screen Height */
+  int   screen_rotation;                /* Display Rotation (0/90/180/270) */
   byte  key_pressed[AINPUT_KEYCODE_MAX / 8];
   
   /* Touch Move Informations */
@@ -121,6 +122,7 @@ byte aipInit() {
   /* Set Screen Information */
   _aip->screen_width    = agw();
   _aip->screen_height   = agh();
+  _aip->screen_rotation = ag_rotation_get();
   // _aip->touch_last_tick = aTick();
   _aip->touch_last_x    = 0;
   _aip->touch_last_y    = 0;
@@ -164,11 +166,12 @@ void aipRelease() {
   /* Free Instance */
   LOGV("Releasing Input Handler Instance");
   free(_aip);
+  _aip = NULL;
 }
 
 /* Set Key Pressed */
 byte aipSetKeyPress(int code, byte state) {
-  if (code <= AINPUT_KEYCODE_MAX) {
+  if (code >= 0 && code < AINPUT_KEYCODE_MAX) {
     byte bit_pos   = 1 << (code % 8);
     
     switch (state) {
@@ -190,7 +193,7 @@ byte aipSetKeyPress(int code, byte state) {
 
 /* Get Key Pressed */
 byte aipGetKeyPressed(int code) {
-  if (code <= AINPUT_KEYCODE_MAX) {
+  if (code >= 0 && code < AINPUT_KEYCODE_MAX) {
     byte bit_pos   = 1 << (code % 8);
     
     if ((_aip->key_pressed[code >> 3]&bit_pos)) {
@@ -258,7 +261,7 @@ byte aipGetInput(AINPUT_EVENTP e) {
             aipSetKeyPress(AINPUT_TOUCH_KEYCODE, e->state);
             /* Set Last Move Info */
             _aip->touch_last_x = e->x;
-            _aip->touch_last_x = e->y;
+            _aip->touch_last_y = e->y;
             // _aip->touch_last_tick = aTick();
             return ret;
             /*
@@ -270,7 +273,7 @@ byte aipGetInput(AINPUT_EVENTP e) {
             aipSetKeyPress(AINPUT_TOUCH_KEYCODE, e->state);
             /* Set Last Move Info */
             _aip->touch_last_x = e->x;
-            _aip->touch_last_x = e->y;
+            _aip->touch_last_y = e->y;
             // _aip->touch_last_tick = aTick();
             return ret;
           }

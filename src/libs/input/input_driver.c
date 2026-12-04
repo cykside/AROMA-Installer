@@ -34,9 +34,9 @@
  *
  */
 #define INDR_DEVPATH                  "/dev/input"
-#define INDR_MAXDEV                   0xf
-#define INDR_SIZEOF_BIT_ARRAY(bits)   ((bits + 7) / 8)
-#define INDR_TEST_BIT(bit, array)     (array[bit/8] & (1<<(bit%8)))
+#define INDR_MAXDEV                   64
+#define INDR_SIZEOF_BIT_ARRAY(bits)   (((bits) + 7) / 8)
+#define INDR_TEST_BIT(bit, array)     ((array)[(bit)/8] & (1 << ((bit)%8)))
 
 /*
  * Enum : Device Type
@@ -58,7 +58,9 @@ enum {
   INDR_POS_ST_DOWNED    = 0x04,
   INDR_POS_ST_LASTSYNC  = 0x08,
   INDR_POS_ST_RLS_NEXT  = 0x10,
-  INDR_POS_ST_IS_VKEY   = 0x20
+  INDR_POS_ST_IS_VKEY   = 0x20,
+  INDR_POS_ST_HAS_X     = 0x40,
+  INDR_POS_ST_HAS_Y     = 0x80
 };
 
 /*
@@ -71,6 +73,9 @@ typedef struct {
   int     tx;               /* Translated X Position */
   int     ty;               /* Translated Y Position */
   int     vk;               /* Virtual Key Code ID */
+  int     mt_slot;          /* Current MT Protocol B Slot */
+  byte    mt_tracking_up;   /* Tracking ID released flag */
+  byte    release_next_syn; /* Release pending on next SYN_REPORT */
   byte    state;            /* State */
   struct  input_absinfo xi; /* Calibrate X */
   struct  input_absinfo yi; /* Calibrate Y */
@@ -96,8 +101,8 @@ typedef struct {
   /* Device Into */
   int       id;              /* device id */
   byte      devclass;        /* Device Class */
-  char      file[10];        /* Input Device Filename */
-  char      name[64];        /* device name */
+  char      file[32];        /* Input Device Filename */
+  char      name[128];       /* device name */
   byte      down;            /* pressed */
   int       vkn;             /* Virtual Key Count */
   INDR_VKP  vks;             /* Virtual Keys */
@@ -169,6 +174,21 @@ byte INDR_init(AINPUTP me) {
   me->internal = (voidp) mi;
   /* Set Initial Value */
   mi->n = 0;
+  /* Optional Touch Axis Overrides via Environment */
+  {
+    const char * env_swap = getenv("AROMA_TOUCH_SWAP_XY");
+    const char * env_fx   = getenv("AROMA_TOUCH_FLIP_X");
+    const char * env_fy   = getenv("AROMA_TOUCH_FLIP_Y");
+    if (env_swap && (env_swap[0] == '1' || env_swap[0] == 't' || env_swap[0] == 'T')) {
+      mi->touch_swap_xy = 1;
+    }
+    if (env_fx && (env_fx[0] == '1' || env_fx[0] == 't' || env_fx[0] == 'T')) {
+      mi->touch_flip_x = 1;
+    }
+    if (env_fy && (env_fy[0] == '1' || env_fy[0] == 't' || env_fy[0] == 'T')) {
+      mi->touch_flip_y = 1;
+    }
+  }
   /* Open Input Device Directory */
   DIR * dir = opendir(INDR_DEVPATH);
   
@@ -196,7 +216,7 @@ byte INDR_init(AINPUTP me) {
       /* Set Device ID */
       mi->dev[mi->n].id     = mi->n;
       /* Set Device Filename */
-      snprintf(mi->dev[mi->n].file, 10, "%s", de->d_name);
+      snprintf(mi->dev[mi->n].file, sizeof(mi->dev[mi->n].file), "%.31s", de->d_name);
       
       /* Load virtualkeys if there are any */
       if (INDR_init_device(mi, fd, &mi->dev[mi->n])) {
@@ -329,8 +349,10 @@ static byte INDR_nonzero(const bytep array_s,
  */
 byte INDR_getdevclass(int fd) {
   /* Figure out the kinds of events the device reports. */
-  byte keyBitmask[(KEY_MAX + 1) / 8];
-  byte absBitmask[(ABS_MAX + 1) / 8];
+  byte keyBitmask[INDR_SIZEOF_BIT_ARRAY(KEY_MAX + 1)];
+  byte absBitmask[INDR_SIZEOF_BIT_ARRAY(ABS_MAX + 1)];
+  memset(keyBitmask, 0, sizeof(keyBitmask));
+  memset(absBitmask, 0, sizeof(absBitmask));
   ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(keyBitmask)), keyBitmask);
   ioctl(fd, EVIOCGBIT(EV_ABS, sizeof(absBitmask)), absBitmask);
   /* Reset Return Value */
@@ -420,6 +442,13 @@ byte INDR_init_device(INDR_INTERNALP mi, int fd, INDR_DEVICEP dev) {
       /* Get Multitouch Calibrations Data */
       ioctl(fd, EVIOCGABS(ABS_MT_POSITION_X), &dev->p.xi);
       ioctl(fd, EVIOCGABS(ABS_MT_POSITION_Y), &dev->p.yi);
+      /* Fallback to single-touch ABS_X/ABS_Y if driver leaves MT absinfo empty */
+      if (dev->p.xi.minimum == dev->p.xi.maximum) {
+        ioctl(fd, EVIOCGABS(ABS_X), &dev->p.xi);
+      }
+      if (dev->p.yi.minimum == dev->p.yi.maximum) {
+        ioctl(fd, EVIOCGABS(ABS_Y), &dev->p.yi);
+      }
     }
     else {
       /* Get Singletouch Calibrations Data */
@@ -428,7 +457,7 @@ byte INDR_init_device(INDR_INTERNALP mi, int fd, INDR_DEVICEP dev) {
     }
     
     /* virtualkeys.{device_name} */
-    strcat(vk_path, dev->name);
+    snprintf(vk_path, sizeof(vk_path), "/sys/board_properties/virtualkeys.%s", dev->name);
     /* Some devices split the keys from the touchscreen */
     int vk_fd = open(vk_path, O_RDONLY);
     
@@ -505,6 +534,12 @@ byte INDR_init_device(INDR_INTERNALP mi, int fd, INDR_DEVICEP dev) {
  */
 byte INDR_translate(AINPUTP me, INDR_DEVICEP dev,
                     AINPUT_EVENTP dest_ev, struct input_event * ev) {
+  /* Route non-BTN_TOUCH hardware keys on hybrid touch+key devices to keyboard translator */
+  if ((dev->devclass & INDR_DEVCLASS_KEYBOARD) &&
+      (ev->type == EV_KEY) && (ev->code != BTN_TOUCH)) {
+    return INDR_translate_keyboard(me, dev, dest_ev, ev);
+  }
+
   if (dev->devclass & INDR_DEVCLASS_TOUCH) {
     /* It's Touch Device - input_translate/translate_touch.c */
     return INDR_translate_touch(me, dev, dest_ev, ev);
@@ -529,7 +564,7 @@ byte INDR_getinput(AINPUTP me, AINPUT_EVENTP dest_ev) {
                       
   /* Polling Loop */
   do {
-    int r = poll(mi->fds, mi->n, -1);
+    int r = poll(mi->fds, mi->n, 200);
     
     if (me->internal == NULL) {
       /* If Released */

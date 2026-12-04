@@ -21,8 +21,11 @@
  *
  */
 #include <sys/reboot.h>
+#include <linux/reboot.h>
 #include <sys/syscall.h>
+#include <signal.h>
 #include "../aroma.h"
+#include "../libs/aroma_recovery.h"
 
 //*
 //* GLOBAL UI VARIABLES
@@ -56,13 +59,18 @@ void a_check_reboot() {
     
     fprintf(apipe(), "ui_print\n");
     usleep(2000000);
+    sync();
     
     if (strcmp(reboot_type, "") == 0) {
       reboot(RB_AUTOBOOT);
     }
+    else if (strcmp(reboot_type, "poweroff") == 0 || strcmp(reboot_type, "shutdown") == 0) {
+      reboot(RB_POWER_OFF);
+    }
     else {
-      // Other
-      syscall(__NR_reboot, 0xfee1dead, 672274793, 0xA1B2C3D4, reboot_type);
+      // Targeted reboot (recovery, bootloader, fastboot, edl, etc.)
+      syscall(__NR_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2,
+              LINUX_REBOOT_CMD_RESTART2, reboot_type);
     }
   }
 }
@@ -103,10 +111,13 @@ void a_splash(char * spipe) {
 //*
 //* Init All Resources
 //*
-void a_init_all() {
-  //-- Init
-  ag_init();                        //-- Init Graphic Framebuffer
+byte a_init_all() {
+  //-- Init Graphic (DRM/KMS or FBDEV)
+  if (!ag_init()) {
+    return 0;
+  }
   ui_init();                        //-- Init Event Handler
+  return 1;
 }
 
 //*
@@ -148,28 +159,56 @@ int main(int argc, char ** argv) {
   printf("Starting " AROMA_NAME " version " AROMA_VERSION "\n"
          "     " AROMA_COPY "\n");
          
-  //-- Check Arguments
-  if (argc != 4) {
+  //-- Check Arguments (accept >= 4 for modern Android 10-17 recovery wrappers)
+  if (argc < 4) {
     LOGE("Unexpected Number of Arguments (%d)\n", argc);
     return 1;
   }
   
-  //-- Check CWM Version
-  if ((argv[1][0] != '1' && argv[1][0] != '2' && argv[1][0] != '3') || argv[1][1] != '\0') {
-    LOGE("Wrong Updater Binary API!!! Expected 1, 2, or 3, But got %s\n", argv[1]);
+  //-- Check Recovery Updater Binary API Version (1, 2, 3, or 4+)
+  char * endptr = NULL;
+  long api_ver = strtol(argv[1], &endptr, 10);
+  if (endptr == argv[1] || *endptr != '\0' || api_ver < 1) {
+    LOGE("Wrong Updater Binary API!!! Expected >= 1, But got %s\n", argv[1]);
     return 2;
+  }
+  if (api_ver > 4) {
+    LOGW("Newer Updater Binary API version %ld detected, continuing in compatibility mode\n", api_ver);
   }
   
   //-- Init Pipe & Show Splash Info
   a_splash(argv[2]);
   
-  //-- Mute Parent Thread
-  if (parent_pid) {
+  //-- Mute Parent Thread (unless disabled via AROMA_NO_MUTE_PARENT)
+  byte mute_parent = (parent_pid > 1 && getenv("AROMA_NO_MUTE_PARENT") == NULL) ? 1 : 0;
+  if (mute_parent) {
     LOGS("Mute Parent\n");
     aroma_memory_parentpid(parent_pid);
-    kill(parent_pid, 19);
+    kill(parent_pid, SIGSTOP);
   }
   
+  //-- Detect Recovery Environment (Modern Android 9-17 Custom Recovery)
+  {
+    AROMA_RECOVERY_TYPE rtype = aroma_recovery_detect();
+    const char * rname = aroma_recovery_name();
+    const char * rver  = aroma_recovery_version();
+    const char * rslot = aroma_recovery_slot();
+    int          rapi  = aroma_recovery_android_api();
+    char         apibuf[16];
+    snprintf(apibuf, sizeof(apibuf), "%d", rapi);
+    setenv("AROMA_RECOVERY_TYPE", rname, 1);
+    setenv("AROMA_RECOVERY_VERSION", rver, 1);
+    setenv("AROMA_IS_TWRP", (rtype == AROMA_REC_TWRP || rtype == AROMA_REC_PBRP) ? "1" : "0", 1);
+    setenv("AROMA_IS_PBRP", (rtype == AROMA_REC_PBRP) ? "1" : "0", 1);
+    setenv("AROMA_SLOT_SUFFIX", rslot, 1);
+    if (rapi > 0) {
+      setenv("AROMA_ANDROID_API", apibuf, 1);
+    }
+    LOGS("Detected Recovery: %s%s%s (slot=%s, api=%d)\n",
+         rname, rver[0] ? " " : "", rver, rslot[0] ? rslot : "none", rapi);
+    fprintf(apipe(), "ui_print Recovery: %s%s%s\n", rname, rver[0] ? " " : "", rver);
+  }
+
   //-- Save to Argument
   LOGS("Saving Arguments\n");
   snprintf(currArgv[0], 255, "%s", argv[1]);
@@ -180,32 +219,38 @@ int main(int argc, char ** argv) {
   if (az_init(argv[3])) {
     //-- Initializing All Resources
     LOGS("Initializing Resource\n");
-    a_init_all();
-    //-- Starting AROMA Installer UI
-    LOGS("Starting Interface\n");
-    
-    if (aui_start()) {
-      fprintf(apipe(), "ui_print " AROMA_NAME " Finished...\nui_print\nui_print\n");
-      retval = 0;
+    if (a_init_all()) {
+      //-- Starting AROMA Installer UI
+      LOGS("Starting Interface\n");
+      
+      if (aui_start()) {
+        fprintf(apipe(), "ui_print " AROMA_NAME " Finished...\nui_print\nui_print\n");
+        retval = 0;
+      }
+      
+      //-- Close Graph Thread
+      LOGS("Close Graph Thread\n");
+      ag_close_thread();
+      //-- Wait Until Clean Up
+      usleep(200000);
+      //-- Release All Resource
+      LOGS("Starting Release\n");
+      a_release_all();
     }
-    
-    //-- Close Graph Thread
-    LOGS("Close Graph Thread\n");
-    ag_close_thread();
-    //-- Wait Until Clean Up
-    usleep(200000);
-    //-- Release All Resource
-    LOGS("Starting Release\n");
-    a_release_all();
+    else {
+      LOGE("Cannot Initialize Display/Input Resources\n");
+      fprintf(apipe(), "ui_print Error: Cannot initialize display (DRM/FBDEV)\n");
+      az_close();
+    }
   }
   else {
     LOGE("Cannot Open Archive\n");
   }
   
   //-- Unmute Parent
-  if (parent_pid) {
+  if (mute_parent) {
     LOGS("Unmute Parent\n");
-    kill(parent_pid, 18);
+    kill(parent_pid, SIGCONT);
   }
   
   //-- REMOVE AROMA TEMPORARY

@@ -23,7 +23,11 @@
 
 #include <sys/stat.h>       //-- Filesystem Stats
 #include "../edify/expr.h"  //-- Edify Parser
+#include "../libs/aroma_recovery.h"
 #include "../aroma.h"
+
+extern void * yy_scan_string(const char * yy_str);
+extern int yyparse(Expr ** root, int * error_count);
 
 #define APARSE_MAXHISTORY 256
 
@@ -763,6 +767,26 @@ Value * AROMA_FILEGETPROP(const char * name, State * state, int argc, Expr * arg
 }
 
 //*
+//* getrecovery() - returns detected recovery identifier
+//*
+Value * AROMA_GETRECOVERY(const char * name, State * state, int argc, Expr * argv[]) {
+  if (argc != 0) {
+    return ErrorAbort(state, "%s() expects 0 args, got %d", name, argc);
+  }
+  return StringValue(strdup(aroma_recovery_name()));
+}
+
+//*
+//* getslot() - returns active A/B slot suffix ("_a", "_b", or "" for A-only)
+//*
+Value * AROMA_GETSLOT(const char * name, State * state, int argc, Expr * argv[]) {
+  if (argc != 0) {
+    return ErrorAbort(state, "%s() expects 0 args, got %d", name, argc);
+  }
+  return StringValue(strdup(aroma_recovery_slot()));
+}
+
+//*
 //* sysprop, property_get
 //*
 Value * AROMA_RECOVERYPROP(const char * name, State * state, int argc, Expr * argv[]) {
@@ -774,8 +798,29 @@ Value * AROMA_RECOVERYPROP(const char * name, State * state, int argc, Expr * ar
   ag_setbusy();
   //-- Get Arguments
   _INITARGS();
-  //-- Parse The Prop
-  char * result = aui_parseprop("/default.prop", args[0]);
+  //-- 1. Try modern Android recovery runtime getprop + prop files
+  char * result = aroma_recovery_getprop(args[0]);
+
+  //-- 2. Fallback via aui_parseprop on standard recovery/Treble property files
+  if (result == NULL) {
+    static const char * prop_files[] = {
+      "/prop.default",
+      "/default.prop",
+      "/system/build.prop",
+      "/system_root/system/build.prop",
+      "/vendor/build.prop",
+      "/product/build.prop",
+      "/odm/build.prop",
+      "/system_ext/build.prop",
+      NULL
+    };
+    int i;
+    for (i = 0; prop_files[i] != NULL && result == NULL; i++) {
+      if (file_exists(prop_files[i])) {
+        result = aui_parseprop((char *) prop_files[i], args[0]);
+      }
+    }
+  }
   
   if (result == NULL) {
     result = strdup("");
@@ -3278,7 +3323,7 @@ Value * AROMA_GETPART(const char * name, State * state, int argc, Expr * argv[])
   byte mtd = ismounted(args[0]);
   
   if (!mtd) {
-    alib_exec("/sbin/mount", args[0]);
+    aroma_recovery_mount(args[0]);
     
     if (!ismounted(args[0])) {
       _FREEARGS();
@@ -3323,7 +3368,7 @@ Value * AROMA_GETPART(const char * name, State * state, int argc, Expr * argv[])
   
   //-- Unmount if previous was unmounted
   if (!mtd) {
-    alib_exec("/sbin/umount", args[0]);
+    aroma_recovery_unmount(args[0]);
   }
   
   //-- Release Arguments
@@ -3677,6 +3722,8 @@ void RegisterAroma() {
   RegisterFunction("resprop",       AROMA_FILEGETPROP);   //-- GET PROP FROM AROMA RESOURCE ZIP
   RegisterFunction("sysprop",       AROMA_RECOVERYPROP);  //-- GET RECOVERY PROP
   RegisterFunction("property_get",  AROMA_RECOVERYPROP);  //-- GET RECOVERY PROP
+  RegisterFunction("getrecovery",   AROMA_GETRECOVERY);   //-- GET RECOVERY TYPE
+  RegisterFunction("getslot",       AROMA_GETSLOT);       //-- GET A/B SLOT SUFFIX (_a/_b/"")
   //-- FILE FUNCTIONS
   RegisterFunction("writetmpfile",  AROMA_WRITEFILE);     //-- WRITE STRING INTO TEMPORARY FILE
   RegisterFunction("write",         AROMA_WRITEFILE);     //-- WRITE STRING INTO FILESYSTEM

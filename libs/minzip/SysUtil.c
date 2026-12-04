@@ -23,6 +23,12 @@
  */
 #define DEFAULT_PAGE_SIZE   4096
 
+static long sysGetPageSize(void)
+{
+    long ps = sysconf(_SC_PAGESIZE);
+    return (ps > 0) ? ps : DEFAULT_PAGE_SIZE;
+}
+
 
 /*
  * Create an anonymous shared memory segment large enough to hold "length"
@@ -166,8 +172,9 @@ int sysMapFileSegmentInShmem(int fd, off_t start, long length,
         return -1;
     }
 
-    /* adjust to be page-aligned */
-    adjust = start % DEFAULT_PAGE_SIZE;
+    /* adjust to be page-aligned (supports both 4KB and Android 15-17 16KB pages) */
+    long pageSize = sysGetPageSize();
+    adjust = (int)(start % pageSize);
     actualStart = start - adjust;
     actualLength = length + adjust;
 

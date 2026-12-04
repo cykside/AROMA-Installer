@@ -1,0 +1,172 @@
+//
+// Soong build configuration for AROMA Installer (Modern Android Custom Recovery)
+//
+// Place this repository at external/aroma-installer inside a modern Android
+// recovery source tree and build with:
+//   m aroma_installer
+//
+
+cc_binary {
+    name: "aroma_installer",
+    recovery: true,
+    static_executable: true,
+
+    srcs: [
+        // ZLIB
+        "libs/zlib/adler32.c",
+        "libs/zlib/crc32.c",
+        "libs/zlib/infback.c",
+        "libs/zlib/inffast.c",
+        "libs/zlib/inflate.c",
+        "libs/zlib/inftrees.c",
+        "libs/zlib/zutil.c",
+
+        // PNG
+        "libs/png/png.c",
+        "libs/png/pngerror.c",
+        "libs/png/pnggccrd.c",
+        "libs/png/pngget.c",
+        "libs/png/pngmem.c",
+        "libs/png/pngpread.c",
+        "libs/png/pngread.c",
+        "libs/png/pngrio.c",
+        "libs/png/pngrtran.c",
+        "libs/png/pngrutil.c",
+        "libs/png/pngset.c",
+        "libs/png/pngtrans.c",
+        "libs/png/pngvcrd.c",
+
+        // MINUTF8 & MINZIP
+        "libs/minutf8/minutf8.c",
+        "libs/minzip/DirUtil.c",
+        "libs/minzip/Hash.c",
+        "libs/minzip/Inlines.c",
+        "libs/minzip/SysUtil.c",
+        "libs/minzip/Zip.c",
+
+        // FREETYPE
+        "libs/freetype/autofit/autofit.c",
+        "libs/freetype/base/basepic.c",
+        "libs/freetype/base/ftapi.c",
+        "libs/freetype/base/ftbase.c",
+        "libs/freetype/base/ftbbox.c",
+        "libs/freetype/base/ftbitmap.c",
+        "libs/freetype/base/ftglyph.c",
+        "libs/freetype/base/ftinit.c",
+        "libs/freetype/base/ftpic.c",
+        "libs/freetype/base/ftstroke.c",
+        "libs/freetype/base/ftsynth.c",
+        "libs/freetype/base/ftsystem.c",
+        "libs/freetype/base/ftlcdfil.c",
+        "libs/freetype/cff/cff.c",
+        "libs/freetype/pshinter/pshinter.c",
+        "libs/freetype/psnames/psnames.c",
+        "libs/freetype/raster/raster.c",
+        "libs/freetype/sfnt/sfnt.c",
+        "libs/freetype/smooth/smooth.c",
+        "libs/freetype/truetype/truetype.c",
+
+        // EDIFY PARSER
+        "src/edify/expr.c",
+        "src/edify/lex.yy.c",
+        "src/edify/parser.c",
+
+        // AROMA CONTROLS
+        "src/controls/aroma_controls.c",
+        "src/controls/aroma_control_button.c",
+        "src/controls/aroma_control_check.c",
+        "src/controls/aroma_control_checkbox.c",
+        "src/controls/aroma_control_menubox.c",
+        "src/controls/aroma_control_checkopt.c",
+        "src/controls/aroma_control_optbox.c",
+        "src/controls/aroma_control_textbox.c",
+        "src/controls/aroma_control_threads.c",
+        "src/controls/aroma_control_imgbutton.c",
+
+        // AROMA LIBRARIES (including DRM/KMS & modern custom recovery support)
+        "src/libs/aroma_array.c",
+        "src/libs/aroma_drm.c",
+        "src/libs/aroma_freetype.c",
+        "src/libs/aroma_graph.c",
+        "src/libs/aroma_input.c",
+        "src/libs/aroma_languages.c",
+        "src/libs/aroma_libs.c",
+        "src/libs/aroma_memory.c",
+        "src/libs/aroma_png.c",
+        "src/libs/aroma_recovery.c",
+        "src/libs/aroma_zip.c",
+
+        // AROMA MAIN
+        "src/main/aroma_ui.c",
+        "src/main/aroma_installer.c",
+        "src/main/aroma.c",
+    ],
+
+    local_include_dirs: [
+        "include",
+        "src",
+    ],
+
+    cflags: [
+        "-O2",
+        "-DFT2_BUILD_LIBRARY=1",
+        "-DDARWIN_NO_CARBON",
+        "-D_AROMA_NODEBUG",
+        "-fdata-sections",
+        "-ffunction-sections",
+        "-fPIC",
+        "-DPIC",
+        "-DAROMA_NAME=\"AROMA Installer\"",
+        "-DAROMA_VERSION=\"2.70RC2-a17\"",
+        "-DAROMA_BUILD=\"android17\"",
+        "-DAROMA_BUILD_CN=\"Flamboyan-A17\"",
+        "-Wno-unused-parameter",
+        "-Wno-unused-variable",
+        "-Wno-unused-function",
+        "-Wno-sign-compare",
+        "-Wno-pointer-sign",
+        "-Wno-parentheses",
+        "-Wno-missing-field-initializers",
+        "-Wno-deprecated-non-prototype",
+        "-Wno-strict-prototypes",
+    ],
+
+    ldflags: [
+        "-Wl,--gc-sections",
+        "-Wl,-z,max-page-size=16384",
+    ],
+
+    arch: {
+        arm: {
+            neon: {
+                srcs: [
+                    "libs/zlib/inflate_fast_copy_neon.s",
+                    "libs/png/png_read_filter_row_neon.s",
+                ],
+                cflags: [
+                    "-D__ARM_HAVE_NEON",
+                ],
+            },
+        },
+        arm64: {
+            cflags: [
+                "-DNO_ADLER32_VEC",
+            ],
+        },
+        x86: {
+            cflags: [
+                "-DNO_ADLER32_VEC",
+            ],
+        },
+        x86_64: {
+            cflags: [
+                "-DNO_ADLER32_VEC",
+            ],
+        },
+    },
+
+    static_libs: [
+        "libm",
+        "libc",
+    ],
+}

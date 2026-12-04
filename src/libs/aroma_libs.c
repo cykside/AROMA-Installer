@@ -302,20 +302,14 @@ int alib_diskusage(const char * path) {
 byte alib_disksize(const char * path, unsigned long * ret, int division) {
   struct statfs fiData;
   
-  if ((statfs(path, &fiData)) < 0) {
+  if ((statfs(path, &fiData)) < 0 || division <= 0) {
     return 0;
   }
   else {
     if (ret != NULL) {
-      double block = ((double) fiData.f_blocks) / division;
-      double sizek = block * fiData.f_bsize;
-      
-      if (block == (sizek / fiData.f_bsize)) {
-        ret[0] = round(sizek);
-      }
-      else {
-        return 0;
-      }
+      double block = ((double) fiData.f_blocks) / (double) division;
+      double sizek = block * (double) fiData.f_bsize;
+      ret[0] = (unsigned long) round(sizek);
     }
     
     return 1;
@@ -324,20 +318,14 @@ byte alib_disksize(const char * path, unsigned long * ret, int division) {
 byte alib_diskfree(const char * path, unsigned long * ret, int division) {
   struct statfs fiData;
   
-  if ((statfs(path, &fiData)) < 0) {
+  if ((statfs(path, &fiData)) < 0 || division <= 0) {
     return 0;
   }
   else {
     if (ret != NULL) {
-      double block = ((double) fiData.f_bfree) / division;
-      double sizek = block * fiData.f_bsize;
-      
-      if (block == (sizek / fiData.f_bsize)) {
-        ret[0] = round(sizek);
-      }
-      else {
-        return 0;
-      }
+      double block = ((double) fiData.f_bfree) / (double) division;
+      double sizek = block * (double) fiData.f_bsize;
+      ret[0] = (unsigned long) round(sizek);
     }
     
     return 1;
@@ -349,7 +337,10 @@ void alib_exec(char * cmd, char * arg) {
   args2[1]    = arg;
   args2[2]    = NULL;
   int pipefd[2];
-  pipe(pipefd);
+  if (pipe(pipefd) != 0) {
+    free(args2);
+    return;
+  }
   pid_t pid = fork();
   
   if (pid == 0) {
@@ -359,12 +350,21 @@ void alib_exec(char * cmd, char * arg) {
   }
   
   close(pipefd[1]);
-  char  buffer[16];
-  FILE * from_child = fdopen(pipefd[0], "r");
-  
-  while (fgets(buffer, sizeof(buffer), from_child) != NULL) {}
-  
-  fclose(from_child);
+  if (pid > 0) {
+    char  buffer[16];
+    FILE * from_child = fdopen(pipefd[0], "r");
+    if (from_child != NULL) {
+      while (fgets(buffer, sizeof(buffer), from_child) != NULL) {}
+      fclose(from_child);
+    }
+    else {
+      close(pipefd[0]);
+    }
+    waitpid(pid, NULL, 0);
+  }
+  else {
+    close(pipefd[0]);
+  }
   free(args2);
 }
 //-- KINETIC CALCULATOR

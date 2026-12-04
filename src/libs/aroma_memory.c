@@ -16,6 +16,8 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <signal.h>
+#include <unistd.h>
 
 #ifndef _AROMA_NODEBUG
 #include <sys/statfs.h>
@@ -140,7 +142,7 @@ void aroma_memory_terminate(const char * message) {
   fprintf(stdout, "\n\naroma/FATAL-ERROR: %s\n\n", message);
   
   if (aroma_parent_pid) {
-    kill(aroma_parent_pid, 18);
+    kill(aroma_parent_pid, SIGCONT);
   }
   
   exit(-1);

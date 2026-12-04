@@ -1,26 +1,28 @@
 LOCAL_PATH := $(call my-dir)
 include $(CLEAR_VARS)
 
-  ## Check for ARM NEON
-  AROMA_ARM_NEON      := false
-  ifeq ($(ARCH_ARM_HAVE_NEON),true)
-    AROMA_ARM_NEON    := true
+  ## Check for 32-bit ARM NEON (arm64 uses built-in AArch64 NEON intrinsics)
+  AROMA_ARM32_NEON    := false
+  ifeq ($(TARGET_ARCH),arm)
+    ifeq ($(ARCH_ARM_HAVE_NEON),true)
+      AROMA_ARM32_NEON := true
+    endif
   endif
   
   ##
-  ## Force Compiling Without ARM NEON
+  ## Force Compiling Without 32-bit ARM NEON
   ##   -- Uncomment This Line --
   ##
-  # AROMA_ARM_NEON      := false
+  # AROMA_ARM32_NEON    := false
   #
   
   ##
   ## VERSIONING
   ##
   AROMA_NAME    := AROMA Installer
-  AROMA_VERSION := 2.70RC2
+  AROMA_VERSION := 2.70RC2-a17
   AROMA_BUILD   := $(shell date +%y%m%d%H)
-  AROMA_CN      := Flamboyan
+  AROMA_CN      := Flamboyan-A17
 
   ## LOCAL PATH COPY
   AROMA_INSTALLER_LOCALPATH := $(LOCAL_PATH)
@@ -34,8 +36,8 @@ include $(CLEAR_VARS)
     libs/zlib/inflate.c \
     libs/zlib/inftrees.c \
     libs/zlib/zutil.c
-  ## ZLIB NEON SOURCE
-  ifeq ($(AROMA_ARM_NEON),true)
+  ## ZLIB 32-bit ARM NEON SOURCE
+  ifeq ($(AROMA_ARM32_NEON),true)
     LOCAL_SRC_FILES += libs/zlib/inflate_fast_copy_neon.s
   endif
   
@@ -54,8 +56,8 @@ include $(CLEAR_VARS)
     libs/png/pngset.c \
     libs/png/pngtrans.c \
     libs/png/pngvcrd.c
-  ## PNG NEON SOURCE
-  ifeq ($(AROMA_ARM_NEON),true)
+  ## PNG 32-bit ARM NEON SOURCE
+  ifeq ($(AROMA_ARM32_NEON),true)
     LOCAL_SRC_FILES += libs/png/png_read_filter_row_neon.s
   endif
     
@@ -113,6 +115,7 @@ include $(CLEAR_VARS)
   ## AROMA LIBRARIES SOURCE FILES
   LOCAL_SRC_FILES += \
     src/libs/aroma_array.c \
+    src/libs/aroma_drm.c \
     src/libs/aroma_freetype.c \
     src/libs/aroma_graph.c \
     src/libs/aroma_input.c \
@@ -120,6 +123,7 @@ include $(CLEAR_VARS)
     src/libs/aroma_libs.c \
     src/libs/aroma_memory.c \
     src/libs/aroma_png.c \
+    src/libs/aroma_recovery.c \
     src/libs/aroma_zip.c
   
   ## AROMA INSTALLER SOURCE FILES
@@ -134,15 +138,16 @@ include $(CLEAR_VARS)
   LOCAL_FORCE_STATIC_EXECUTABLE := true
   
   ## INCLUDES & OUTPUT PATH
-  LOCAL_C_INCLUDES              := $(AROMA_INSTALLER_LOCALPATH)/include
+  LOCAL_C_INCLUDES              := $(AROMA_INSTALLER_LOCALPATH)/include $(AROMA_INSTALLER_LOCALPATH)/src
   LOCAL_MODULE_PATH             := $(AROMA_INSTALLER_LOCALPATH)/out
   
   ## COMPILER FLAGS
   LOCAL_CFLAGS                  := -O2 
   LOCAL_CFLAGS                  += -DFT2_BUILD_LIBRARY=1 -DDARWIN_NO_CARBON 
   LOCAL_CFLAGS                  += -fdata-sections -ffunction-sections
-  LOCAL_CFLAGS                  += -Wl,--gc-sections -fPIC -DPIC
+  LOCAL_CFLAGS                  += -fPIC -DPIC
   LOCAL_CFLAGS                  += -D_AROMA_NODEBUG
+  LOCAL_LDFLAGS                 += -Wl,--gc-sections -Wl,-z,max-page-size=16384
 #  LOCAL_CFLAGS                  += -D_AROMA_VERBOSE_INFO
   
   ## SET VERSION
@@ -151,8 +156,10 @@ include $(CLEAR_VARS)
   LOCAL_CFLAGS += -DAROMA_BUILD="\"$(AROMA_BUILD)\""
   LOCAL_CFLAGS += -DAROMA_BUILD_CN="\"$(AROMA_CN)\""
   
-  ifeq ($(AROMA_ARM_NEON),true)
+  ifeq ($(AROMA_ARM32_NEON),true)
     LOCAL_CFLAGS                  += -mfloat-abi=softfp -mfpu=neon -D__ARM_HAVE_NEON
+  else
+    LOCAL_CFLAGS                  += -DNO_ADLER32_VEC
   endif
   
   ## INCLUDED LIBRARIES

@@ -18,9 +18,17 @@
 #define MINZIP_INLINE_MAGIC_H_
 
 #ifndef MINZIP_GENERATE_INLINES
-#define INLINE extern __inline__
+#if defined(__GNUC__) || defined(__clang__)
+#define INLINE static __inline__
 #else
-#define INLINE
+#define INLINE static inline
+#endif
+#else
+#if defined(__GNUC__) || defined(__clang__)
+#define INLINE static __inline__
+#else
+#define INLINE static inline
+#endif
 #endif
 
 #endif  // MINZIP_INLINE_MAGIC_H_
